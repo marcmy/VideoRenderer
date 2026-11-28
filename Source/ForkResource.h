@@ -49,6 +49,9 @@
 #define IDC_RIFE_OUTPUT_SHARPEN                20086
 #define IDF_PS_11_RIFE_SHARPEN                 20087
 #define IDC_RIFE_HOLD_LONG_GAPS                 20088
+#define IDC_RIFE_HOLD_FAST_MOTION               20089
+#define IDC_RIFE_FAST_MOTION_LIMIT              20090
+#define IDC_STATIC_RIFE_FAST_MOTION             20091
 #define IDC_RIFE_MODEL                         20035
 #define IDC_STATIC_RIFE_CUSTOM_FPS             20036
 #define IDC_RIFE_RULES_ENABLED                 20037

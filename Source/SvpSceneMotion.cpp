@@ -5,8 +5,13 @@
 #include "SvpSceneMotion.h"
 #include "../external/SVPflow1/groupofplanes.h"
 #include "../external/SVPflow1/pyramidlayout.h"
+#include <algorithm>
+#include <cmath>
+#include <limits>
 #include <malloc.h>
 #include <new>
+#include <utility>
+#include <vector>
 
 namespace {
 constexpr unsigned Block = 16;
@@ -61,6 +66,7 @@ struct CSvpSceneMotion::Impl {
     std::unique_ptr<Pyramid> first, second;
     std::unique_ptr<GroupOfPlanes> motion;
     std::vector<int> vectors;
+    std::vector<std::pair<double, unsigned>> displacements;
     Impl(unsigned w, unsigned h) : width((w + Block - 1) / Block * Block),
         height((h + Block - 1) / Block * Block), visibleWidth(w), visibleHeight(h) {
         unsigned levels = 1;
@@ -111,19 +117,42 @@ bool CSvpSceneMotion::Analyze(const uint8_t* firstBgra, unsigned firstPitch,
         uint64_t badArea = 0, totalArea = 0;
         double errorSum = 0;
         const unsigned columns = state.width / Block, rows = state.height / Block;
+        state.displacements.clear();
         for (unsigned by = 0; by < rows; ++by) for (unsigned bx = 0; bx < columns; ++bx) {
             const unsigned area = std::min(Block, width - bx * Block) * std::min(Block, height - by * Block);
+            const size_t entry = 1 + static_cast<size_t>(by * columns + bx) * 2;
+            // SVPflow1 stores (x << 16) + y in whole pixels at nPel 1.
+            const int mv = state.vectors[entry];
+            const int dy = static_cast<int16_t>(mv & 0xffff);
+            const int dx = (mv - dy) >> 16;
             // SVPflow1 packs adjusted matching error in the low 24 bits,
             // and mean block brightness in the high byte. Ignore brightness.
-            const auto packed = static_cast<uint32_t>(state.vectors[2 + (by * columns + bx) * 2]);
+            const auto packed = static_cast<uint32_t>(state.vectors[entry + 1]);
             const double error = static_cast<double>(packed & 0x00ffffff) / (Block * Block * 255.0);
             totalArea += area; errorSum += error * area;
             if (error > BlockError) badArea += area;
+            // A block the search could not match, such as a small object moving
+            // too far for the pyramid to follow, counts as faster than any limit.
+            state.displacements.emplace_back(error > BlockError ? std::numeric_limits<double>::infinity()
+                : std::sqrt(double(dx) * dx + double(dy) * dy), area);
         }
         result.blocks = columns * rows;
         result.badFraction = static_cast<double>(badArea) / totalArea;
         result.meanError = errorSum / totalArea;
         result.cut = result.badFraction > BadCoverage;
+        // The fastest blocks covering SvpFastMotionArea of the picture, so a
+        // small fast object counts without one stray vector deciding.
+        std::sort(state.displacements.begin(), state.displacements.end(),
+            [](const auto& a, const auto& b) { return a.first > b.first; });
+        const double fastArea = SvpFastMotionArea * static_cast<double>(totalArea);
+        uint64_t covered = 0;
+        for (const auto& [displacement, area] : state.displacements) {
+            covered += area;
+            if (static_cast<double>(covered) >= fastArea) {
+                result.fastMotion = displacement / width;
+                break;
+            }
+        }
         return true;
     } catch (const std::bad_alloc&) {
         Reset();

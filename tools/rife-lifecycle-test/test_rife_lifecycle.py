@@ -55,6 +55,19 @@ assert gap.index("if (!previous->sourcePresentationQueued)") < gap.index("QueueS
 assert gap.index("QueueSourceFrame(*previous, previous->time)") < gap.index("QueueSourceFrame(*currentFrame, currentFrame->time)")
 assert "adaptiveGapEnd = currentFrame->time" in gap and "continue;" in gap
 
+# Fast-motion hold: decided from SVPflow1 motion before inference, and always a
+# repeat of the earlier source frame, never a scene blend.
+process_pair = function_body(rife_pipeline, "void ProcessPairJob(")
+fast = process_pair.index("second.settings.bRifeHoldFastMotion")
+assert process_pair.index("DetectSvpSceneCut(workerState, first, second, svpMotion)") < fast
+assert "RifeFastMotionExceeds(svpMotion->fastMotion" in process_pair
+assert process_pair.index("result.fastMotionHold = true") < process_pair.index("GenerateRife(")
+present = function_body(rife_pipeline, "bool PresentPairJob(")
+held = function_body(present, "if (result.fastMotionHold)")
+assert "QueueTexture(second, first.texture.p, target.presentationTime, true)" in held
+assert "sceneBlender" not in held
+assert present.index("if (result.fastMotionHold)") < present.index("if (result.sceneCut)")
+
 assert "AcquireRifePresentationSurface" in dx11_header and "AcquireRifePresentationSurface" in rife_bridge, (
     "generated RIFE frames need a presentation surface whose retirement query owns texture reuse"
 )

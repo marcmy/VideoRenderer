@@ -272,7 +272,9 @@ Lower resolution trades picture detail for less inference work. All frames in th
 
 **Light output sharpening** adds one pixel-shader pass after the final SDR shader resize of RIFE frames. It is off by default. Ctrl+J shows **RIFE sharpen** when the pass ran.
 
-**Hold frames across gaps of 100 ms or more** leaves the earlier source frame on screen during long gaps and resumes interpolation on the next eligible pair. This is off by default. Ctrl+J shows the number of gaps held under **RIFE gaps**.
+**Hold gaps of 100 ms or more** leaves the earlier source frame on screen during long gaps and resumes interpolation on the next eligible pair. This is off by default. Ctrl+J shows the number of gaps held under **RIFE gaps**.
+
+**Hold motion faster than N% of width** targets the smear RIFE can produce when it cannot track motion, most often on low-frame-rate or heavily compressed video: instead of a still double image, the earlier source frame stays on screen for that pair, so fast moments stutter rather than blur. Before inference, SVPflow1 motion analysis measures how far the fastest-moving 2% of the picture travels between the two source frames, as a percent of picture width. Blocks the search cannot match, such as a small object moving too far, count as faster than any limit. Held pairs skip RIFE entirely. It runs whichever scene detection is selected, is off by default, and defaults to 10% when enabled. Ctrl+J's **RIFE motion** line shows the latest and recent-peak measurement and how many pairs were held; set the limit just below the values you see during smeared scenes.
 
 Ctrl+J's existing **RIFE input** line shows original, working and model-padded dimensions. Match displayed size can reinitialize RIFE when the displayed rectangle changes; a custom limit stays independent of window size. Changed working dimensions invalidate queued frames and the learned capacity. Seeking and pause/resume otherwise retain their existing behavior, and Stop still clears it. Performance Boost may build a new engine for the new working dimensions; existing caches are retained.
 

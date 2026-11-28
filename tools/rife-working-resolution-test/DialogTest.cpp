@@ -44,6 +44,9 @@ int wmain(int argc, wchar_t** argv)
     settings.bRifeOutputSharpen = true;
     assert(!settings.bRifeHoldLongGaps);
     settings.bRifeHoldLongGaps = true;
+    assert(!settings.bRifeHoldFastMotion && settings.iRifeFastMotionLimit == RIFE_FAST_MOTION_DEF);
+    settings.bRifeHoldFastMotion = true;
+    settings.iRifeFastMotionLimit = 7;
     const HWND dialog = CreateDialogIndirectParamW(module, resourceTemplate, nullptr, DialogProc,
         reinterpret_cast<LPARAM>(&settings));
     assert(dialog && !IsWindowVisible(dialog));
@@ -65,6 +68,28 @@ int wmain(int argc, wchar_t** argv)
     assert(IsWindowEnabled(GetDlgItem(dialog, IDC_RIFE_OUTPUT_SHARPEN)));
     assert(IsDlgButtonChecked(dialog, IDC_RIFE_HOLD_LONG_GAPS) == BST_CHECKED);
     assert(IsWindowEnabled(GetDlgItem(dialog, IDC_RIFE_HOLD_LONG_GAPS)));
+    assert(IsDlgButtonChecked(dialog, IDC_RIFE_HOLD_FAST_MOTION) == BST_CHECKED);
+    assert(GetDlgItemInt(dialog, IDC_RIFE_FAST_MOTION_LIMIT, nullptr, FALSE) == 7);
+    assert(IsWindowEnabled(GetDlgItem(dialog, IDC_RIFE_FAST_MOTION_LIMIT)));
+    {
+        // Unchecking disables the limit but keeps its value for later.
+        CheckDlgButton(dialog, IDC_RIFE_HOLD_FAST_MOTION, BST_UNCHECKED);
+        DialogProc(dialog, WM_COMMAND, MAKEWPARAM(IDC_RIFE_HOLD_FAST_MOTION, BN_CLICKED), 0);
+        assert(!IsWindowEnabled(GetDlgItem(dialog, IDC_RIFE_FAST_MOTION_LIMIT)));
+        assert(!IsWindowEnabled(GetDlgItem(dialog, IDC_STATIC_RIFE_FAST_MOTION)));
+        Settings_t readback;
+        assert(ReadControls(dialog, readback));
+        assert(!readback.bRifeHoldFastMotion && readback.iRifeFastMotionLimit == 7);
+        CheckDlgButton(dialog, IDC_RIFE_HOLD_FAST_MOTION, BST_CHECKED);
+        DialogProc(dialog, WM_COMMAND, MAKEWPARAM(IDC_RIFE_HOLD_FAST_MOTION, BN_CLICKED), 0);
+        assert(IsWindowEnabled(GetDlgItem(dialog, IDC_RIFE_FAST_MOTION_LIMIT)));
+        for (const int limit : {RIFE_FAST_MOTION_MIN, 25, RIFE_FAST_MOTION_MAX}) {
+            SetDlgItemInt(dialog, IDC_RIFE_FAST_MOTION_LIMIT, limit, FALSE);
+            assert(ReadControls(dialog, readback));
+            assert(readback.bRifeHoldFastMotion && readback.iRifeFastMotionLimit == limit);
+        }
+        SetDlgItemInt(dialog, IDC_RIFE_FAST_MOTION_LIMIT, 7, FALSE);
+    }
     for (const int model : {RIFE_MODEL_44, RIFE_MODEL_46, RIFE_MODEL_415_LITE, RIFE_MODEL_425_LITE}) {
         SelectComboValue(dialog, IDC_RIFE_MODEL, model);
         EnableControls(dialog);
@@ -78,6 +103,7 @@ int wmain(int argc, wchar_t** argv)
         assert(!readback.bRifeVsrFirst);
         assert(readback.bRifeOutputSharpen);
         assert(readback.bRifeHoldLongGaps);
+        assert(readback.bRifeHoldFastMotion && readback.iRifeFastMotionLimit == 7);
         Settings_t copied;
         CopyRifeSettings(copied, readback);
         assert(RifeSettingsEqual(copied, readback));
@@ -119,10 +145,25 @@ int wmain(int argc, wchar_t** argv)
     assert(!IsWindowEnabled(GetDlgItem(dialog, IDC_RIFE_OUTPUT_SHARPEN)));
     assert(!settings.bRifeHoldLongGaps && IsDlgButtonChecked(dialog, IDC_RIFE_HOLD_LONG_GAPS) == BST_UNCHECKED);
     assert(!IsWindowEnabled(GetDlgItem(dialog, IDC_RIFE_HOLD_LONG_GAPS)));
+    assert(!settings.bRifeHoldFastMotion && settings.iRifeFastMotionLimit == RIFE_FAST_MOTION_DEF);
+    assert(IsDlgButtonChecked(dialog, IDC_RIFE_HOLD_FAST_MOTION) == BST_UNCHECKED);
+    assert(!IsWindowEnabled(GetDlgItem(dialog, IDC_RIFE_HOLD_FAST_MOTION)));
+    assert(!IsWindowEnabled(GetDlgItem(dialog, IDC_RIFE_FAST_MOTION_LIMIT)));
     RECT vsrFirst = {}, sharpen = {};
     assert(GetWindowRect(GetDlgItem(dialog, IDC_RIFE_VSR_FIRST), &vsrFirst));
     assert(GetWindowRect(GetDlgItem(dialog, IDC_RIFE_OUTPUT_SHARPEN), &sharpen));
     assert(vsrFirst.right <= sharpen.left);
+    {
+        // The gap and fast-motion controls share one row without overlapping.
+        RECT previous = {};
+        for (const int id : {IDC_RIFE_HOLD_LONG_GAPS, IDC_RIFE_HOLD_FAST_MOTION,
+                IDC_RIFE_FAST_MOTION_LIMIT, IDC_STATIC_RIFE_FAST_MOTION}) {
+            RECT rect = {};
+            assert(GetWindowRect(GetDlgItem(dialog, id), &rect));
+            assert(previous.right <= rect.left);
+            previous = rect;
+        }
+    }
     assert(!IsWindowEnabled(GetDlgItem(dialog, IDC_RIFE_FEATURE_REUSE)));
     assert(!IsWindowEnabled(GetDlgItem(dialog, IDC_RIFE_FLOW_REUSE)));
     assert(!IsWindowEnabled(GetDlgItem(dialog, IDC_RIFE_PRESERVE_PRECISION)));
@@ -131,7 +172,8 @@ int wmain(int argc, wchar_t** argv)
     GetClientRect(dialog, &client);
     for (const int id : {IDC_RIFE_PROCESSING_RESOLUTION, IDC_RIFE_PROCESSING_LIMIT, IDC_RIFE_SCENE_DETECTION,
             IDC_RIFE_RULES_LIST, IDC_RIFE_FEATURE_REUSE, IDC_RIFE_FLOW_REUSE, IDC_RIFE_PRESERVE_PRECISION,
-            IDC_RIFE_VSR_FIRST, IDC_RIFE_OUTPUT_SHARPEN, IDC_RIFE_HOLD_LONG_GAPS, IDOK, IDCANCEL, IDC_BUTTON_RIFE_DEFAULTS}) {
+            IDC_RIFE_VSR_FIRST, IDC_RIFE_OUTPUT_SHARPEN, IDC_RIFE_HOLD_LONG_GAPS, IDC_RIFE_HOLD_FAST_MOTION,
+            IDC_RIFE_FAST_MOTION_LIMIT, IDC_STATIC_RIFE_FAST_MOTION, IDOK, IDCANCEL, IDC_BUTTON_RIFE_DEFAULTS}) {
         RECT rect = {};
         GetWindowRect(GetDlgItem(dialog, id), &rect);
         MapWindowPoints(nullptr, dialog, reinterpret_cast<POINT*>(&rect), 2);

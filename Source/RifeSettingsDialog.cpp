@@ -312,6 +312,8 @@ constexpr SettingsTooltip kRifeTooltips[] = {
 	{IDC_RIFE_MODE, L"How many frames to show. To screen matches the display's refresh rate, Movie multiplies the source's frame rate, and the others aim for a fixed rate. Audio and source timing don't change."},
 	{IDC_RIFE_CUSTOM_FPS, L"The frame rate to aim for when the interpolation rate is Custom."},
 	{IDC_RIFE_HOLD_LONG_GAPS, L"Hold the earlier source frame across gaps of 100 ms or more. Interpolation resumes after the next source frame."},
+	{IDC_RIFE_HOLD_FAST_MOTION, L"Hold the earlier source frame, instead of generating blurred in-between frames, when part of the picture moves farther between source frames than this share of the picture's width, or changes in ways the motion search cannot follow. Fast moments stutter instead of smearing. Ctrl+J shows the measured motion. Uses SVPflow1 motion analysis whichever scene detection is selected."},
+	{IDC_RIFE_FAST_MOTION_LIMIT, L"Displacement between two source frames, as a percent of picture width, that the fastest-moving 2% of the picture must reach to hold. Lower holds more often. 1 to 50."},
 	{IDC_RIFE_FLOW_REUSE, L"Estimates motion once per source pair instead of once per generated frame, which is much faster. Motion within a pair becomes a straight line. Coarse still refines each frame; Retime is fastest, but very fast or repetitive motion can jump. Needs 4.25 Lite and Feature reuse."},
 	{IDC_RIFE_GPU_THREADS, L"How many source pairs RIFE can work on at once. More uses more VRAM, and adds little speed once the GPU is fully busy."},
 	{IDC_RIFE_MODEL, L"Select one interpolation model. RIFE 4.25 Lite is the fastest RIFE option and the only one with Flow reuse. Maxine Frame Generation appears for supported Ada and Blackwell GPUs."},
@@ -399,6 +401,8 @@ void CopyRifeSettings(Settings_t& dst, const Settings_t& src)
 	dst.bRifeVsrFirst = src.bRifeVsrFirst;
 	dst.bRifeOutputSharpen = src.bRifeOutputSharpen;
 	dst.bRifeHoldLongGaps = src.bRifeHoldLongGaps;
+	dst.bRifeHoldFastMotion = src.bRifeHoldFastMotion;
+	dst.iRifeFastMotionLimit = src.iRifeFastMotionLimit;
 	dst.iRifeProcessingResolution = src.iRifeProcessingResolution;
 	dst.iRifeProcessingLimit = src.iRifeProcessingLimit;
 	dst.iRifeSceneDetection = src.iRifeSceneDetection;
@@ -422,6 +426,8 @@ bool RifeSettingsEqual(const Settings_t& a, const Settings_t& b)
 		&& a.bRifeVsrFirst == b.bRifeVsrFirst
 		&& a.bRifeOutputSharpen == b.bRifeOutputSharpen
 		&& a.bRifeHoldLongGaps == b.bRifeHoldLongGaps
+		&& a.bRifeHoldFastMotion == b.bRifeHoldFastMotion
+		&& a.iRifeFastMotionLimit == b.iRifeFastMotionLimit
 		&& a.bRifePerformanceBoost == b.bRifePerformanceBoost
 		&& a.iRifeProcessingResolution == b.iRifeProcessingResolution
 		&& a.iRifeProcessingLimit == b.iRifeProcessingLimit
@@ -450,6 +456,7 @@ void EnableControls(HWND hwnd)
 		IDC_RIFE_VSR_FIRST,
 		IDC_RIFE_OUTPUT_SHARPEN,
 		IDC_RIFE_HOLD_LONG_GAPS,
+		IDC_RIFE_HOLD_FAST_MOTION,
 		IDC_RIFE_PROCESSING_RESOLUTION,
 		IDC_RIFE_SCENE_DETECTION,
 		IDC_RIFE_SCENE_PROCESSING,
@@ -475,6 +482,9 @@ void EnableControls(HWND hwnd)
 	const BOOL limitEnabled = enabled && ComboValue(hwnd, IDC_RIFE_PROCESSING_RESOLUTION) == RIFE_RESOLUTION_Limit;
 	EnableWindow(GetDlgItem(hwnd, IDC_RIFE_PROCESSING_LIMIT), limitEnabled);
 	EnableWindow(GetDlgItem(hwnd, IDC_STATIC_RIFE_PROCESSING_LIMIT), limitEnabled);
+	const BOOL fastMotionEnabled = enabled && IsDlgButtonChecked(hwnd, IDC_RIFE_HOLD_FAST_MOTION) == BST_CHECKED;
+	EnableWindow(GetDlgItem(hwnd, IDC_RIFE_FAST_MOTION_LIMIT), fastMotionEnabled);
+	EnableWindow(GetDlgItem(hwnd, IDC_STATIC_RIFE_FAST_MOTION), fastMotionEnabled);
 }
 
 void PopulateInterpolationModels(HWND hwnd, int gpu, int model)
@@ -512,6 +522,8 @@ void SetControls(HWND hwnd, const Settings_t& settings)
 	CheckDlgButton(hwnd, IDC_RIFE_VSR_FIRST, settings.bRifeVsrFirst ? BST_CHECKED : BST_UNCHECKED);
 	CheckDlgButton(hwnd, IDC_RIFE_OUTPUT_SHARPEN, settings.bRifeOutputSharpen ? BST_CHECKED : BST_UNCHECKED);
 	CheckDlgButton(hwnd, IDC_RIFE_HOLD_LONG_GAPS, settings.bRifeHoldLongGaps ? BST_CHECKED : BST_UNCHECKED);
+	CheckDlgButton(hwnd, IDC_RIFE_HOLD_FAST_MOTION, settings.bRifeHoldFastMotion ? BST_CHECKED : BST_UNCHECKED);
+	SetDlgItemInt(hwnd, IDC_RIFE_FAST_MOTION_LIMIT, settings.iRifeFastMotionLimit, FALSE);
 	CheckDlgButton(hwnd, IDC_DETAILED_STATS,
 		settings.bDetailedStats ? BST_CHECKED : BST_UNCHECKED);
 	SelectComboValue(hwnd, IDC_RIFE_SCENE_DETECTION, settings.iRifeSceneDetection);
@@ -587,6 +599,17 @@ bool ReadControls(HWND hwnd, Settings_t& settings)
 	settings.bRifeVsrFirst = IsDlgButtonChecked(hwnd, IDC_RIFE_VSR_FIRST) == BST_CHECKED;
 	settings.bRifeOutputSharpen = IsDlgButtonChecked(hwnd, IDC_RIFE_OUTPUT_SHARPEN) == BST_CHECKED;
 	settings.bRifeHoldLongGaps = IsDlgButtonChecked(hwnd, IDC_RIFE_HOLD_LONG_GAPS) == BST_CHECKED;
+	settings.bRifeHoldFastMotion = IsDlgButtonChecked(hwnd, IDC_RIFE_HOLD_FAST_MOTION) == BST_CHECKED;
+	BOOL fastMotionValid = FALSE;
+	const UINT fastMotionLimit = GetDlgItemInt(hwnd, IDC_RIFE_FAST_MOTION_LIMIT, &fastMotionValid, FALSE);
+	if (settings.bRifeHoldFastMotion && (!fastMotionValid
+			|| fastMotionLimit < RIFE_FAST_MOTION_MIN || fastMotionLimit > RIFE_FAST_MOTION_MAX)) {
+		MessageBoxW(hwnd, L"Enter a fast-motion limit from 1 to 50 percent of the picture width.",
+			L"Frame interpolation settings", MB_OK | MB_ICONERROR);
+		return false;
+	}
+	if (fastMotionValid) settings.iRifeFastMotionLimit = std::clamp(static_cast<int>(fastMotionLimit),
+		RIFE_FAST_MOTION_MIN, RIFE_FAST_MOTION_MAX);
 	settings.bRifeFeatureReuse = IsDlgButtonChecked(hwnd, IDC_RIFE_FEATURE_REUSE) == BST_CHECKED;
 	settings.iRifeFlowReuse = static_cast<int>(ComboValue(hwnd, IDC_RIFE_FLOW_REUSE));
 	settings.bRifePerformanceBoost = IsDlgButtonChecked(hwnd, IDC_RIFE_PERFORMANCE_BOOST) == BST_CHECKED;
@@ -668,6 +691,7 @@ INT_PTR CALLBACK DialogProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lPara
 			}
 			break;
 		case IDC_RIFE_FEATURE_REUSE:
+		case IDC_RIFE_HOLD_FAST_MOTION:
 			if (HIWORD(wParam) == BN_CLICKED) {
 				EnableControls(hwnd);
 				return TRUE;

@@ -39,6 +39,8 @@ constexpr LPCWSTR OPT_RifeFlowReuse = L"RifeFlowReuse";
 constexpr LPCWSTR OPT_RifeVsrFirst = L"RifeVsrFirst";
 constexpr LPCWSTR OPT_RifeOutputSharpen = L"RifeOutputSharpen";
 constexpr LPCWSTR OPT_RifeHoldLongGaps = L"RifeHoldLongGaps";
+constexpr LPCWSTR OPT_RifeHoldFastMotion = L"RifeHoldFastMotion";
+constexpr LPCWSTR OPT_RifeFastMotionLimit = L"RifeFastMotionLimitPercent";
 constexpr LPCWSTR OPT_RifePerformanceBoost  = L"RifePerformanceBoost";
 constexpr LPCWSTR OPT_RifeProcessingResolution = L"RifeProcessingResolution";
 constexpr LPCWSTR OPT_RifeProcessingLimit      = L"RifeProcessingLimit";
@@ -83,6 +85,8 @@ bool RifeSettingsChanged(const Settings_t& a, const Settings_t& b)
 		|| a.iRifeFlowReuse != b.iRifeFlowReuse
 		|| a.bRifeVsrFirst != b.bRifeVsrFirst
 		|| a.bRifeHoldLongGaps != b.bRifeHoldLongGaps
+		|| a.bRifeHoldFastMotion != b.bRifeHoldFastMotion
+		|| a.iRifeFastMotionLimit != b.iRifeFastMotionLimit
 		|| a.bRifePerformanceBoost != b.bRifePerformanceBoost
 		|| a.iRifeProcessingResolution != b.iRifeProcessingResolution
 		|| a.iRifeProcessingLimit != b.iRifeProcessingLimit
@@ -358,6 +362,11 @@ void LoadRifeSettings(Settings_t& settings)
 	if (ERROR_SUCCESS == key.QueryDWORDValue(OPT_RifeVsrFirst, dw)) settings.bRifeVsrFirst = !!dw;
 	if (ERROR_SUCCESS == key.QueryDWORDValue(OPT_RifeOutputSharpen, dw)) settings.bRifeOutputSharpen = !!dw;
 	if (ERROR_SUCCESS == key.QueryDWORDValue(OPT_RifeHoldLongGaps, dw)) settings.bRifeHoldLongGaps = !!dw;
+	if (ERROR_SUCCESS == key.QueryDWORDValue(OPT_RifeHoldFastMotion, dw)) settings.bRifeHoldFastMotion = !!dw;
+	if (ERROR_SUCCESS == key.QueryDWORDValue(OPT_RifeFastMotionLimit, dw)
+			&& dw >= RIFE_FAST_MOTION_MIN && dw <= RIFE_FAST_MOTION_MAX) {
+		settings.iRifeFastMotionLimit = static_cast<int>(dw);
+	}
 	if (ERROR_SUCCESS == key.QueryDWORDValue(OPT_RifePerformanceBoost, dw)) {
 		settings.bRifePerformanceBoost = !!dw;
 	}
@@ -445,6 +454,8 @@ STDMETHODIMP_(void) CMpcVideoRenderer::SetSettings(const Settings_t& settings)
 		? settings.iRifeProcessingResolution : RIFE_RESOLUTION_Source;
 	adjusted.iRifeProcessingLimit = std::clamp(settings.iRifeProcessingLimit,
 		RifeProcessingLimitMin, RifeProcessingLimitMax);
+	adjusted.iRifeFastMotionLimit = std::clamp(settings.iRifeFastMotionLimit,
+		RIFE_FAST_MOTION_MIN, RIFE_FAST_MOTION_MAX);
 	ClampSdrEnhanceSettings(adjusted);
 	ClampFeatureHotkeySettings(adjusted);
 	if (adjusted.iRifeMode != RIFE_MODE_Disabled) {
@@ -486,6 +497,8 @@ STDMETHODIMP CMpcVideoRenderer::SaveSettings()
 		key.SetDWORDValue(OPT_RifeVsrFirst, m_Sets.bRifeVsrFirst ? 1u : 0u);
 		key.SetDWORDValue(OPT_RifeOutputSharpen, m_Sets.bRifeOutputSharpen ? 1u : 0u);
 		key.SetDWORDValue(OPT_RifeHoldLongGaps, m_Sets.bRifeHoldLongGaps ? 1u : 0u);
+		key.SetDWORDValue(OPT_RifeHoldFastMotion, m_Sets.bRifeHoldFastMotion ? 1u : 0u);
+		key.SetDWORDValue(OPT_RifeFastMotionLimit, static_cast<DWORD>(m_Sets.iRifeFastMotionLimit));
 		key.SetDWORDValue(OPT_RifePerformanceBoost, m_Sets.bRifePerformanceBoost ? 1u : 0u);
 		key.SetDWORDValue(OPT_DetailedStatistics,   m_Sets.bDetailedStats ? 1u : 0u);
 		key.SetDWORDValue(OPT_SdrEnhanceMode,       static_cast<DWORD>(m_Sets.iSdrEnhanceMode));

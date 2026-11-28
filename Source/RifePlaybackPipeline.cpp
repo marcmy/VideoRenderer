@@ -306,6 +306,8 @@ struct CRifePlaybackPipeline::Impl
         bool inferenceFailed = false;
         bool skippedLate = false;
         bool sceneCut = false;
+        // Too fast for RIFE: hold the earlier source frame instead of smearing.
+        bool fastMotionHold = false;
     };
 
     struct PairJob {
@@ -487,6 +489,14 @@ struct CRifePlaybackPipeline::Impl
     std::atomic_uint64_t generatedFrames = 0;
     std::atomic_uint64_t sceneRepeatFrames = 0;
     std::atomic_uint64_t heldLongGaps = 0;
+    std::atomic_uint64_t heldFastMotionPairs = 0;
+    std::atomic_uint64_t fastMotionHoldFrames = 0;
+    // Latest and recent-peak fast-motion measurements for Ctrl+J, as a
+    // fraction of picture width; infinite means the search lost track.
+    mutable std::mutex fastMotionMutex;
+    double fastMotionLast = -1;
+    double fastMotionPeak = -1;
+    std::chrono::steady_clock::time_point fastMotionPeakTime;
     std::atomic_uint64_t sceneBlendFrames = 0;
     std::atomic_uint64_t alternateSkippedFrames = 0;
     std::atomic_uint32_t sourceFpsMilli = 0;
@@ -1464,11 +1474,11 @@ struct CRifePlaybackPipeline::Impl
         return analyzed && cut;
     }
 
-    bool DetectSvpSceneCut(InferenceWorkerState& workerState, const SourceFrame& first, const SourceFrame& second)
+    bool AnalyzeSvpMotion(InferenceWorkerState& workerState, const SourceFrame& first, const SourceFrame& second,
+        SvpSceneResult& result)
     {
         const auto start = std::chrono::steady_clock::now();
         auto* device = second.processor ? second.processor->GetRifeDevice() : nullptr;
-        SvpSceneResult result;
         const bool analyzed = workerState.svpDetector.Analyze(device, first.texture, second.texture,
             second.contentWidth, second.contentHeight, result);
         svpSceneUs.fetch_add(ElapsedMicroseconds(start), std::memory_order_relaxed);
@@ -1477,7 +1487,30 @@ struct CRifePlaybackPipeline::Impl
             const auto size = workerState.svpDetector.Size();
             svpAnalysisDimensions.store((uint64_t(size.width) << 32) | size.height, std::memory_order_relaxed);
             svpBadCoverageMilli.store(static_cast<uint32_t>(result.badFraction * 100000), std::memory_order_relaxed);
+            RecordFastMotion(result.fastMotion);
+        }
+        return analyzed;
+    }
+
+    void RecordFastMotion(const double motion)
+    {
+        const auto now = std::chrono::steady_clock::now();
+        std::lock_guard lock(fastMotionMutex);
+        fastMotionLast = motion;
+        if (motion >= fastMotionPeak || now - fastMotionPeakTime > std::chrono::seconds(2)) {
+            fastMotionPeak = motion;
+            fastMotionPeakTime = now;
+        }
+    }
+
+    // svpMotion receives the analysis when it succeeded, for the fast-motion hold.
+    bool DetectSvpSceneCut(InferenceWorkerState& workerState, const SourceFrame& first, const SourceFrame& second,
+        std::optional<SvpSceneResult>& svpMotion)
+    {
+        SvpSceneResult result;
+        if (AnalyzeSvpMotion(workerState, first, second, result)) {
             lastSceneDiagnosticMode.store(SceneDiagSvp, std::memory_order_relaxed);
+            svpMotion = result;
             return result.cut;
         }
         svpSceneFallbacks.fetch_add(1, std::memory_order_relaxed);
@@ -1713,8 +1746,21 @@ struct CRifePlaybackPipeline::Impl
         bool sceneCut = hasTimelySyntheticTarget
             && second.settings.iRifeSceneDetection == RIFE_SCENE_Image
             && DetectImageSceneCut(workerState.imageDetector, first, second);
+        std::optional<SvpSceneResult> svpMotion;
         if (hasTimelySyntheticTarget && second.settings.iRifeSceneDetection == RIFE_SCENE_SVPflow1) {
-            sceneCut = DetectSvpSceneCut(workerState, first, second);
+            sceneCut = DetectSvpSceneCut(workerState, first, second, svpMotion);
+        }
+        // Decided before inference, so a held pair also costs no RIFE work.
+        bool fastMotion = false;
+        if (hasTimelySyntheticTarget && !sceneCut && second.settings.bRifeHoldFastMotion) {
+            // SVPflow1 scene detection already tried this pair; do not repeat a failed analysis.
+            if (!svpMotion && second.settings.iRifeSceneDetection != RIFE_SCENE_SVPflow1) {
+                SvpSceneResult measured;
+                if (AnalyzeSvpMotion(workerState, first, second, measured)) svpMotion = measured;
+            }
+            fastMotion = svpMotion && RifeFastMotionExceeds(svpMotion->fastMotion,
+                second.settings.iRifeFastMotionLimit);
+            if (fastMotion) heldFastMotionPairs.fetch_add(1, std::memory_order_relaxed);
         }
         bool advancedDeferredInputs = false;
         const auto retainDeferredInputs = [&]() {
@@ -1747,6 +1793,11 @@ struct CRifePlaybackPipeline::Impl
                 continue;
             }
             if (sceneDecisionReady && sceneCut) {
+                PublishTargetResult(job, targetIndex, std::move(result));
+                continue;
+            }
+            if (fastMotion) {
+                result.fastMotionHold = true;
                 PublishTargetResult(job, targetIndex, std::move(result));
                 continue;
             }
@@ -1981,6 +2032,13 @@ struct CRifePlaybackPipeline::Impl
             if (result.skippedLate) {
                 continue;
             }
+            if (result.fastMotionHold) {
+                // Always a hold, even with Blend for scene changes: a blend is
+                // the smear this avoids. The next source frame keeps its time.
+                fastMotionHoldFrames.fetch_add(1, std::memory_order_relaxed);
+                job.queuedOutput |= QueueTexture(second, first.texture.p, target.presentationTime, true);
+                continue;
+            }
             if (result.sceneCut) {
                 job.queuedOutput |= queueSceneCutTarget(target);
                 continue;
@@ -2129,6 +2187,23 @@ struct CRifePlaybackPipeline::Impl
             lateSyntheticDrops.load(std::memory_order_relaxed));
         if (owner->m_Sets.bRifeHoldLongGaps) {
             diagnostics += std::format(L"\nRIFE gaps     : held {}", heldLongGaps.load(std::memory_order_relaxed));
+        }
+        if (owner->m_Sets.bRifeHoldFastMotion) {
+            double last = -1, peak = -1;
+            {
+                std::lock_guard lock(fastMotionMutex);
+                last = fastMotionLast;
+                peak = fastMotionPeak;
+            }
+            const auto describe = [](double motion) -> std::wstring {
+                if (motion < 0) return L"none";
+                if (!std::isfinite(motion)) return L"untracked";
+                return std::format(L"{:.1f}%", motion * 100.0);
+            };
+            diagnostics += std::format(L"\nRIFE motion   : {} now, {} peak 2 s; hold at {}%, held {} pairs ({} frames)",
+                describe(last), describe(peak), owner->m_Sets.iRifeFastMotionLimit,
+                heldFastMotionPairs.load(std::memory_order_relaxed),
+                fastMotionHoldFrames.load(std::memory_order_relaxed));
         }
         const auto inferenceFallback = inferenceFallbackFrames.load(std::memory_order_relaxed);
         const auto sourceFallback = sourceContinuityFrames.load(std::memory_order_relaxed);

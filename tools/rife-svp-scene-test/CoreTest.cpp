@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <thread>
 #include <vector>
 
@@ -32,22 +33,43 @@ void RunShape(unsigned w, unsigned h) {
     CSvpSceneMotion detector;
     auto a = Picture(w,h);
     SvpSceneResult result;
-    auto test = [&](const char* label, const Image& b, bool cut) {
+    // expectedPixels < 0 skips the fast-motion check.
+    auto test = [&](const char* label, const Image& b, bool cut, double expectedPixels = -1) {
         Check(detector.Analyze(a.data(),w*4,b.data(),w*4,w,h,result), "analysis success");
-        printf("%ux%u %-18s cut %d bad %.4f error %.4f image %.4f\n", w,h,label,result.cut,result.badFraction,result.meanError,Difference(a,b));
+        printf("%ux%u %-18s cut %d bad %.4f error %.4f image %.4f motion %.2f px\n", w,h,label,result.cut,
+            result.badFraction,result.meanError,Difference(a,b),result.fastMotion*w);
         Check(result.cut == cut, label);
+        if (expectedPixels >= 0) Check(std::abs(result.fastMotion * w - expectedPixels) <= 1.5, label);
     };
-    test("identical",a,false);
+    test("identical",a,false,0);
     auto alpha = a;
     for(size_t i=3;i<alpha.size();i+=4) alpha[i]=0;
-    test("alpha-only",alpha,false);
-    test("pan +8",Picture(w,h,8),false);
-    test("pan -8",Picture(w,h,-8),false);
-    test("diagonal pan",Picture(w,h,4,-4),false);
+    test("alpha-only",alpha,false,0);
+    test("pan +8",Picture(w,h,8),false,8);
+    test("pan -8",Picture(w,h,-8),false,8);
+    test("diagonal pan",Picture(w,h,4,-4),false,std::sqrt(32.0));
     if(w >= 128) {
         auto pan = Picture(w,h,24);
         Check(Difference(a,pan) > .15,"motion exceeds fixed-pixel image threshold");
-        test("large pan +24",pan,false);
+        test("large pan +24",pan,false,24);
+    }
+    if(w >= 256) {
+        // A small object (about 4% of the picture) moves far over a still background.
+        const unsigned side = 48, fromX = w/4, toX = w/4 + 40, top = h/2 - side/2;
+        auto object = Picture(side,side,0,0,7);
+        auto paint = [&](Image& image, unsigned left) {
+            for(unsigned y=0;y<side;++y) memcpy(&image[(static_cast<size_t>(top+y)*w+left)*4], &object[static_cast<size_t>(y)*side*4], side*4);
+        };
+        auto before = a, after = a;
+        paint(before, fromX); paint(after, toX);
+        Check(detector.Analyze(before.data(),w*4,after.data(),w*4,w,h,result), "analysis success");
+        printf("%ux%u %-18s cut %d bad %.4f motion %.2f px\n", w,h,"fast object +40",result.cut,result.badFraction,result.fastMotion*w);
+        // SVPflow1's pyramid loses an object this small; its unmatched blocks count as too fast.
+        Check(!result.cut && result.fastMotion * w >= 30, "small fast object reaches the fast-motion area");
+        auto slow = a;
+        paint(slow, fromX + 2);
+        Check(detector.Analyze(before.data(),w*4,slow.data(),w*4,w,h,result) && result.fastMotion * w <= 3.5,
+            "slow small object stays below the fast-motion area");
     }
     test("zoom 1.04",Picture(w,h,0,0,0,1.04),false);
     auto noise = a;

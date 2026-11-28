@@ -208,6 +208,10 @@ constexpr inline int RIFE_CUSTOM_FPS_MAX = 240;
 constexpr inline int RIFE_GPU_THREADS_DEF = 2;
 constexpr inline int RIFE_GPU_THREADS_MIN = 1;
 constexpr inline int RIFE_GPU_THREADS_MAX = 3;
+// Fast-motion hold: displacement per source pair, percent of picture width.
+constexpr inline int RIFE_FAST_MOTION_DEF = 10;
+constexpr inline int RIFE_FAST_MOTION_MIN = 1;
+constexpr inline int RIFE_FAST_MOTION_MAX = 50;
 
 // Optional SDR-to-SDR perceptual enhancement (Direct3D 11, SDR sources only).
 enum :int {
@@ -394,6 +398,8 @@ struct Settings_t {
 	bool bRifeVsrFirst; // RTX VSR upscales source frames before RIFE.
 	bool bRifeOutputSharpen;
 	bool bRifeHoldLongGaps;
+	bool bRifeHoldFastMotion;
+	int iRifeFastMotionLimit;
 
 	Settings_t() {
 		SetDefault();
@@ -489,6 +495,8 @@ struct Settings_t {
 		bRifeVsrFirst                   = true;
 		bRifeOutputSharpen              = false;
 		bRifeHoldLongGaps               = false;
+		bRifeHoldFastMotion             = false;
+		iRifeFastMotionLimit            = RIFE_FAST_MOTION_DEF;
 		iRifeSceneDetection             = RIFE_SCENE_SVPflow1;
 		iRifeProcessingResolution       = RIFE_RESOLUTION_Source;
 		iRifeProcessingLimit            = RifeProcessingLimitDefault;
