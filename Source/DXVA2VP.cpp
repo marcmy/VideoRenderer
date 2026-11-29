@@ -420,28 +420,28 @@ HRESULT CDXVA2VP::InitVideoProcessor(
 	CheckPointer(m_pDXVA2_VPService, E_FAIL);
 
 	ReleaseVideoProcessor();
-	HRESULT hr = S_OK;
+
+	if (m_VendorId == PCIV_NVIDIA && inputFmt == D3DFMT_YUY2) {
+		DLog(L"CDXVA2VP::InitVideoProcessor() : YUY2 input is broken on Nvidia");
+		return E_FAIL;
+	}
 
 	// Initialize the video descriptor.
 	DXVA2_VideoDesc videodesc = {};
-	videodesc.SampleWidth = width;
+	videodesc.SampleWidth  = width;
 	videodesc.SampleHeight = height;
 	//videodesc.SampleFormat.value = m_srcExFmt.value; // do not need to fill it here
 	videodesc.SampleFormat.SampleFormat = deinterlacing ? DXVA2_SampleFieldInterleavedOddFirst : DXVA2_SampleProgressiveFrame;
-	if (inputFmt == D3DFMT_X8R8G8B8 || inputFmt == D3DFMT_A8R8G8B8) {
-		videodesc.Format = D3DFMT_YUY2; // hack
-	} else {
-		videodesc.Format = inputFmt;
-	}
-	videodesc.InputSampleFreq.Numerator = 60;
+	videodesc.Format = inputFmt;
+	videodesc.InputSampleFreq.Numerator   = 60;
 	videodesc.InputSampleFreq.Denominator = 1;
-	videodesc.OutputFrameFreq.Numerator = 60;
+	videodesc.OutputFrameFreq.Numerator   = 60;
 	videodesc.OutputFrameFreq.Denominator = 1;
 
 	// Query the video processor GUID.
 	UINT count;
 	GUID* guids = nullptr;
-	hr = m_pDXVA2_VPService->GetVideoProcessorDeviceGuids(&videodesc, &count, &guids);
+	HRESULT hr = m_pDXVA2_VPService->GetVideoProcessorDeviceGuids(&videodesc, &count, &guids);
 	if (FAILED(hr)) {
 		DLog(L"CDXVA2VP::InitVideoProcessor() : GetVideoProcessorDeviceGuids() failed with error {}", HR2Str(hr));
 		return hr;
@@ -497,6 +497,11 @@ HRESULT CDXVA2VP::InitVideoProcessor(
 
 	outputFmt = TestOutputFmt;
 
+	m_bDeintDoublePossible = m_DXVA2VPcaps.DeinterlaceTechnology & // check all deinterlacing types except Inverse Telecine
+		( DXVA2_DeinterlaceTech_BOBLineReplicate | DXVA2_DeinterlaceTech_BOBVerticalStretch | DXVA2_DeinterlaceTech_BOBVerticalStretch4Tap
+		| DXVA2_DeinterlaceTech_MedianFiltering | DXVA2_DeinterlaceTech_EdgeFiltering
+		| DXVA2_DeinterlaceTech_FieldAdaptive | DXVA2_DeinterlaceTech_PixelAdaptive | DXVA2_DeinterlaceTech_MotionVectorSteered );
+
 	m_NumRefSamples = 1 + m_DXVA2VPcaps.NumBackwardRefSamples;
 	if (deinterlacing == DEINT_HackFutureFrames) {
 		m_NumRefSamples += m_DXVA2VPcaps.NumForwardRefSamples;
@@ -547,9 +552,19 @@ void CDXVA2VP::ReleaseVideoProcessor()
 	m_DXVA2VPcaps = {};
 	m_NumRefSamples = 1;
 
+	m_bDeintDoublePossible = false;
+
 	m_srcFormat   = D3DFMT_UNKNOWN;
 	m_srcWidth    = 0;
 	m_srcHeight   = 0;
+}
+
+BOOL CDXVA2VP::IsReady()
+{
+	if (m_pDXVA2_VP) {
+		return (m_bDeintDoublePossible) ? 2 : 1;
+	}
+	return FALSE;
 }
 
 HRESULT CDXVA2VP::AddMediaSampleAndSurface(IMediaSample* pSample, IDirect3DSurface9* pSurface, const UINT frameNum, const DXVA2_SampleFormat sampleFmt)

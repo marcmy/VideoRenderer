@@ -782,12 +782,6 @@ HRESULT CDX9VideoProcessor::InitializeDXVA2VP(const FmtConvParams_t& params, con
 
 	DLog(L"CDX9VideoProcessor::InitializeDXVA2VP() started with input surface: {}, {} x {}", D3DFormatToString(dxva2format), width, height);
 
-	if (m_VendorId != PCIV_INTEL && (dxva2format == D3DFMT_X8R8G8B8 || dxva2format == D3DFMT_A8R8G8B8)) {
-		m_DXVA2VP.ReleaseVideoProcessor();
-		DLog(L"CDX9VideoProcessor::InitializeDXVA2VP() : RGB input is not supported");
-		return E_FAIL;
-	}
-
 	m_DXVA2OutputFmt = m_InternalTexFmt;
 	const int deinterlacing = m_bInterlaced ? m_iVPDeinterlacing : DEINT_Disable;
 	HRESULT hr = m_DXVA2VP.InitVideoProcessor(dxva2format, width, height, m_srcExFmt, deinterlacing, m_DXVA2OutputFmt);
@@ -1385,7 +1379,7 @@ HRESULT CDX9VideoProcessor::CopySample(IMediaSample* pSample)
 					} else {
 						m_CurrentSampleFmt = DXVA2_SampleFieldInterleavedOddFirst;  // Bottom-field first
 					}
-					m_bDoubleFrames = m_iVPDeinterlacing && m_bDeintDouble && m_DXVA2VP.IsReady();
+					m_bDoubleFrames = m_iVPDeinterlacing && m_bDeintDouble && m_DXVA2VP.IsReady() == 2;
 				}
 			}
 		}

@@ -1291,7 +1291,7 @@ HRESULT CDX11VideoProcessor::MeasureHdrPeak(const Tex2D_t& tex, const CRect& rec
 	}
 
 	float frameTime = m_rtAvgTimePerFrame > 0 ? static_cast<float>(m_rtAvgTimePerFrame) / 10000000.0f : 1.0f / 24.0f;
-	if (m_bDeintDouble && m_bInterlaced && m_D3D11VP.IsReady()) {
+	if (m_bDoubleFrames) {
 		frameTime *= 0.5f; // two Render() calls per source frame
 	}
 	frameTime = std::clamp(frameTime, 1.0f / 120.0f, 0.1f);
@@ -3252,7 +3252,7 @@ HRESULT CDX11VideoProcessor::CopySample(IMediaSample* pSample)
 					} else {
 						m_SampleFormat = D3D11_VIDEO_FRAME_FORMAT_INTERLACED_BOTTOM_FIELD_FIRST; // Bottom-field first
 					}
-					m_bDoubleFrames = m_iVPDeinterlacing && m_bDeintDouble && m_D3D11VP.IsReady();
+					m_bDoubleFrames = m_iVPDeinterlacing && m_bDeintDouble && m_D3D11VP.IsReady() == 2;
 				}
 			}
 		}
