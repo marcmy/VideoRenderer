@@ -20,7 +20,14 @@
 
 #pragma once
 
+#include <memory>
+#include <mutex>
+#include "RifeSpatialPolicy.h"
+#include "RifePresentationPreparation.h"
+#include "RifeFrameInterpolation.h"
+
 #include <DXGI1_2.h>
+#include <dxgi1_3.h>
 #include <dxva2api.h>
 #include <dxgi1_5.h>
 #include <strmif.h>
@@ -28,12 +35,18 @@
 #include "IVideoRenderer.h"
 #include "DX11Helper.h"
 #include "D3D11VP.h"
+#include "NvidiaMaxineVSR.h"
+#include "NvidiaFrameInterpolation.h"
 #include "D3DUtil/D3D11Font.h"
 #include "D3DUtil/D3D11Geometry.h"
 #include "VideoProcessor.h"
+#include "RollingTimingWindow.h"
+#include "GpuPassTimer.h"
 #include "SubPic/DX11SubPic.h"
 
+#include <array>
 #include <atomic>
+#include <mutex>
 
 #define TEST_SHADER 0
 
@@ -69,8 +82,44 @@ private:
 
 	Tex11Video_t m_TexSrcVideo; // for copy of frame
 	Tex2D_t m_TexConvertOutput;
+	Tex2D_t m_TexRifeConvertOutput;
+	Tex2D_t m_TexMaxineInput;
+	Tex2D_t m_TexMaxineVSR;
+	Tex2D_t m_TexMaxineDenoise;
+	Tex2D_t m_TexMaxineDeblur;
+	Tex2D_t m_MaxineAmountSource, m_TexMaxineAmountEnhanced, m_TexMaxineAmountBaseline, m_TexMaxineAmountVPBaseline;
+	CRect m_MaxineAmountSourceRect;
+	ID3D11Texture2D* m_MaxineAmountExpectedTexture = nullptr;
+	bool m_bMaxineAmountPending = false;
+	bool m_bMaxineAmountBaselineOriented = false;
+	CComPtr<ID3D11PixelShader> m_pPSMaxineAmount, m_pPSMaxineMix;
+	CComPtr<ID3D11Buffer> m_pMaxineAmountConstants;
+	// Optional SDR-to-SDR enhancement: one post-scale step, so it runs once
+	// per source image (before RIFE/NvOFFRUC when interpolating) and never
+	// again when an interpolated or prepared frame is presented.
+	int m_iSdrEnhanceMode = SDR_ENHANCE_Off;
+	int m_iSdrEnhanceContrast = SDR_ENHANCE_CONTRAST_DEF;
+	int m_iSdrEnhancePivot = SDR_ENHANCE_PIVOT_DEF;
+	int m_iSdrEnhanceVibrance = SDR_ENHANCE_VIBRANCE_DEF;
+	int m_iSdrEnhanceSkinProtection = SDR_ENHANCE_SKIN_DEF;
+	CComPtr<ID3D11PixelShader> m_pPSSdrEnhance;
+	CComPtr<ID3D11Buffer> m_pSdrEnhanceConstants;
+	CGpuPassTimer m_SdrEnhanceTimer;
+	CSize m_SdrEnhanceSize;
+	bool m_bSdrEnhanceBeforeInterpolation = false;
+
+	// Brief message after a renderer hotkey switches a feature. Set from the
+	// player's UI thread and drawn by the presenting thread.
+	std::mutex m_ToggleMessageLock;
+	std::wstring m_ToggleMessage;
+	uint64_t m_ToggleMessageUntil = 0;
+	// Regular D3D11 staging target for the fully processed source frame.
+	// Maxine must finish before the NvOFFRUC keyed-mutex input transaction
+	// begins, otherwise the two CUDA/D3D11 interop stacks can serialize.
+	Tex2D_t m_TexFrameInterpolationInput;
 	Tex2D_t m_TexResize;        // for intermediate result of two-pass resize
 	CTex2DRing m_TexsPostScale;
+	CTex2DRing m_TexsRifePostScale;
 	Tex2D_t m_TexDither;
 
 	// for GetAlignmentSize()
@@ -82,6 +131,26 @@ private:
 
 	// D3D11 Video Processor
 	CD3D11VP m_D3D11VP;
+	// Independent progressive presentation processors; decoder/field history
+	// stays in m_D3D11VP. NVIDIA VSR receives NV12 after RIFE's RGB output.
+	CD3D11VP m_RifeVsrConvertVP;
+	CD3D11VP m_RifeUpscaleVP;
+	D3D11_TEXTURE2D_DESC m_RifeUpscaleInputDesc = {};
+	CRect m_RifeUpscaleContentRect;
+	CSize m_RifeVsrContentSize;
+	CSize m_RifeVsrStorageSize;
+	// Local diagnostic builds only; registry selection is ignored in normal builds.
+	DWORD m_RifeVsrInputProbeMode = 0;
+	ULONGLONG m_RifeVsrInputProbeReadTick = 0;
+	// Source preparation suppresses VSR without clearing the final-upscale request.
+	bool m_bRifeVsrSourceDisabled = false;
+	CSize m_RifeUpscaleOutputSize;
+	int m_RifeUpscaleSuperRes = SUPERRES_Disable;
+	bool m_bRifeUpscaleAttempted = false;
+	bool m_bRifeUpscaleUsed = false;
+	std::wstring m_strRifeUpscaleStatus;
+	Tex2D_t m_TexRifeUpscaleOutput;
+	Tex2D_t m_TexRifeVsrNV12;
 
 	CComPtr<ID3D11Buffer> m_pCorrectionConstants;
 	CComPtr<ID3D11PixelShader> m_pPSCorrection;
@@ -172,6 +241,7 @@ private:
 
 	CComPtr<IDXGIFactory2>   m_pDXGIFactory2;
 	CComPtr<IDXGISwapChain1> m_pDXGISwapChain1;
+	CComPtr<IDXGISwapChainMedia> m_pDXGISwapChainMedia;
 	CComPtr<IDXGISwapChain4> m_pDXGISwapChain4;
 	CComPtr<IDXGIOutput>    m_pDXGIOutput;
 	DXGI_COLOR_SPACE_TYPE m_currentSwapChainColorSpace = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
@@ -206,12 +276,100 @@ private:
 	CD3D11Rectangle m_Underlay;
 	CD3D11Lines     m_Lines;
 	CD3D11Polyline  m_SyncLine;
+	CRollingTimingWindow<256> m_DxgiPresentCallTiming;
+	std::atomic_int m_DxgiPresentationMode = -1;
+	std::atomic_long m_DxgiMediaStatsHr = E_PENDING;
+	std::atomic_uint64_t m_DxgiPresentationModeChanges = 0;
+	UINT m_DxgiMediaStatsPollCountdown = 0;
 
 	bool m_bExclusiveScreen = false;
 	bool m_bFullScreen = false;
 
 	int m_iVPSuperRes = SUPERRES_Disable;
 	bool m_bVPUseSuperRes = false; // but it is not exactly
+
+	int m_iMaxineOperation = MAXINE_OPERATION_Disabled;
+	int m_iMaxineSourceMode = MAXINE_SOURCE_Auto;
+	int m_iMaxineQuality = MAXINE_QUALITY_High;
+	int m_iMaxineScale = MAXINE_SCALE_MatchOutput;
+	int m_iMaxineOversample = MAXINE_OVERSAMPLE_Off;
+	int m_iMaxineSourceLimit = SUPERRES_1080p;
+	int m_iMaxineDenoise = MAXINE_FILTER_Off;
+	int m_iMaxineDeblur = MAXINE_FILTER_Off;
+	int m_iMaxinePipeline = MAXINE_PIPELINE_UpscaleDenoiseDeblur;
+	int m_iMaxineGPU = MAXINE_GPU_Auto;
+	int m_iMaxineAutoBitrate = MAXINE_AUTO_BITRATE_DEF;
+	int m_iMaxineStrength = 100;
+	int m_iMaxineAmount = 100;
+	DWORD m_dwSourceBitRate = 0;
+	bool m_bMaxineVSRUsed = false;
+	CSize m_MaxineVSRInputSize;
+	CSize m_MaxineVSRSize;
+	int m_iMaxineResolvedMode = -1;
+	bool m_bMaxineOversampleClamped = false;
+	std::wstring m_strMaxineVSRStatus = L"Disabled";
+	std::wstring m_strMaxinePipeline;
+	std::wstring m_strMaxineRuntimeInfo;
+	CNvidiaMaxineVSR m_MaxineVSR;
+	CNvidiaMaxineVSR m_MaxineDenoise;
+	CNvidiaMaxineVSR m_MaxineDeblur;
+
+	int m_iFrameInterpolationMode = FRUC_MODE_Disabled;
+	int m_iFrameInterpolationSourceLimit = FRUC_SOURCE_LIMIT_1080p;
+	int m_iFrameInterpolationMaxOutput = FRUC_MAX_OUTPUT_60;
+	int m_iFrameInterpolationGPU = FRUC_GPU_Auto;
+	bool m_bFrameInterpolationFallback = true;
+	bool m_bFrameInterpolationPrepared = false;
+	bool m_bFrameInterpolationOutputReady = false;
+	bool m_bFrameInterpolationRepeated = false;
+	REFERENCE_TIME m_rtFrameInterpolationPrepared = INVALID_TIME;
+	REFERENCE_TIME m_rtFrameInterpolationMidpoint = INVALID_TIME;
+	REFERENCE_TIME m_rtFrameInterpolationLastInput = INVALID_TIME;
+	ID3D11Texture2D* m_pFrameInterpolationTexture = nullptr;
+	ID3D11ShaderResourceView* m_pFrameInterpolationView = nullptr;
+	enum RifeD3DFailureStage : UINT {
+		RIFE_D3D_FAILURE_NONE = 0,
+		RIFE_D3D_FAILURE_PREPARE_COPY_SAMPLE,
+		RIFE_D3D_FAILURE_PREPARE_CREATE_RTV,
+		RIFE_D3D_FAILURE_PREPARE_PROCESS,
+		RIFE_D3D_FAILURE_PRESENT_CREATE_TEXTURE,
+		RIFE_D3D_FAILURE_PRESENT_CREATE_QUERY,
+		RIFE_D3D_FAILURE_PRESENT_RETIRE_QUERY,
+		RIFE_D3D_FAILURE_RENDER_GET_BUFFER,
+		RIFE_D3D_FAILURE_RENDER_CREATE_RTV,
+		RIFE_D3D_FAILURE_RENDER_PROCESS,
+		RIFE_D3D_FAILURE_RENDER_PRESENT,
+		RIFE_D3D_FAILURE_RENDER_SOURCE,
+	};
+	struct FrameInterpolationPresentationSurface {
+		Tex2D_t texture;
+		CSize rifeContentSize = CSize(0, 0); // Logical crop captured with the queued frame.
+		std::shared_ptr<RifeCudaOutputLease> cudaOutput;
+		CComPtr<ID3D11Query> retireQuery;
+		bool inUse = false;
+		bool retirePending = false;
+		int64_t retireStartTick = 0;
+	};
+	static constexpr UINT FrameInterpolationSurfaceCount = 8;
+	std::array<FrameInterpolationPresentationSurface, FrameInterpolationSurfaceCount> m_FrameInterpolationPresentationSurfaces;
+	std::atomic_uint64_t m_RifePresentationRetireLastUs = 0;
+	std::atomic_uint64_t m_RifePresentationRetireMaxUs = 0;
+	struct RifeCopyFence;
+	std::shared_ptr<RifeCopyFence> GetRifeCopyFence();
+	std::mutex m_RifeCopyFenceMutex;
+	std::shared_ptr<RifeCopyFence> m_RifeCopyFence;
+	std::atomic_uint64_t m_RifePresentationRetireCount = 0;
+	std::atomic_uint64_t m_RifePresentationRetireBusyChecks = 0;
+	CRollingTimingWindow<256> m_RifePresentationRetireTiming;
+	std::atomic_uint m_RifeD3DFailureStage = RIFE_D3D_FAILURE_NONE;
+	std::atomic_long m_RifeD3DFailureHr = S_OK;
+	std::atomic_long m_RifeDeviceRemovedReason = S_OK;
+	void RecordRifeD3DFailure(UINT stage, HRESULT hr);
+	const wchar_t* RifeD3DFailureStageName(UINT stage) const;
+	std::atomic_uint64_t m_FrameInterpolationGeneration = 0;
+	uint64_t m_FrameInterpolationPendingGeneration = 0;
+	std::wstring m_strFrameInterpolationStatus = L"Disabled";
+	CNvidiaFrameInterpolation m_FrameInterpolation;
 
 	bool m_bVPRTXVideoHDR = false;
 	bool m_bVPUseRTXVideoHDR = false;
@@ -221,6 +379,7 @@ private:
 	bool m_bHdrDisplayModeEnabled             = false;
 	bool m_bHdrAllowSwitchDisplay             = true;
 	bool m_bACMEnabled                        = false;
+	CSize m_DisplaySize                       = CSize(0, 0);
 
 	UINT m_srcVideoTransferFunction = 0; // need a description or rename
 
@@ -299,6 +458,14 @@ private:
 	void ReleaseSwapChain();
 
 	UINT GetPostScaleSteps();
+	// HDR sources, RTX Video HDR and HDR-to-SDR conversion never use it.
+	bool SdrEnhanceActive() const { return m_pPSSdrEnhance && !SourceIsHDR() && !m_bVPUseRTXVideoHDR; }
+	// The enhancement needs a float input and dithered output to avoid banding.
+	DXGI_FORMAT GetPostScaleTexFormat(DXGI_FORMAT format) const {
+		return SdrEnhanceActive() ? DXGI_FORMAT_R16G16B16A16_FLOAT : format;
+	}
+	void UpdateSdrEnhanceShader();
+	HRESULT SdrEnhancePass(const Tex2D_t& Tex, ID3D11Texture2D* pRenderTarget, const CRect& rect, bool rifeSourcePreparation);
 
 	HRESULT CreatePShaderFromResource(ID3D11PixelShader** ppPixelShader, UINT resid);
 	void SetShaderConvertColorParams();
@@ -347,6 +514,14 @@ public:
 	BOOL GetAlignmentSize(const CMediaType& mt, SIZE& Size) override;
 
 	HRESULT ProcessSample(IMediaSample* pSample) override;
+	bool PrepareFrameInterpolation(IMediaSample* pSample, REFERENCE_TIME& sourceTime,
+		REFERENCE_TIME& requestedMidpoint, UINT& sourceSurface) override;
+	bool SubmitFrameInterpolation(REFERENCE_TIME sourceTime, REFERENCE_TIME requestedMidpoint,
+		REFERENCE_TIME& midpointTime) override;
+	void CancelFrameInterpolationSubmission() override;
+	HRESULT RenderFrameInterpolation(const REFERENCE_TIME frameStartTime) override;
+	HRESULT RenderFrameInterpolationSource(UINT sourceSurface, const REFERENCE_TIME frameStartTime) override;
+	void ReleaseFrameInterpolationSource(UINT sourceSurface) override;
 	HRESULT CopySample(IMediaSample* pSample);
 	// Render: 1 - render first fied or progressive frame, 2 - render second fied, 0 or other - forced repeat of render.
 	HRESULT Render(int field, const REFERENCE_TIME frameStartTime) override;
@@ -382,7 +557,63 @@ public:
 	void SetPGSSubtitles(bool bPGSSubtitles) override;
 
 private:
+	bool IsFrameInterpolationEligible(REFERENCE_TIME frameDuration);
+	HRESULT RenderPreparedFrame(const bool interpolated, const REFERENCE_TIME frameStartTime);
+	void ResetFrameInterpolation();
+	bool GetMaxineVSRTargetSize(const CRect& dstRect, CSize& targetSize, bool& upscaleNeeded);
+	bool GetMaxineVSRTargetSizeForInput(const CRect& dstRect, const CSize& sourceSize,
+		bool sourceAlreadyOriented, CSize& targetSize, bool& upscaleNeeded);
+	bool ApplyMaxine(Tex2D_t*& pInputTexture, CRect& srcRect, const CSize& sourceSize,
+		const CSize& targetSize, bool upscaleNeeded, bool forceInputStaging,
+		const MpcvrRifeCudaOutput* cudaInput = nullptr);
+	unsigned ResolveMaxineUpscaleMode() const;
 	void UpdateTexures();
+public:
+	bool PrepareRifeSource(IMediaSample* pSample, ID3D11Texture2D* target, REFERENCE_TIME& sourceTime, UINT alignment = 32u);
+	bool AcquireRifePresentationSurface(UINT width, UINT height, ID3D11Texture2D** target, UINT& sourceSurface);
+	bool ReserveRifePresentationSurface(ID3D11Texture2D* source, UINT& sourceSurface, CSize contentSize);
+	// Surfaces shared with CUDA stay imported, so nothing between D3D11 copies and CUDA work
+	// takes the device lock. Each copy signals this fence and a worker reads it without the lock.
+	bool EnsureRifeCopyFence();
+	uint64_t SignalRifeCopyFence();
+	void FlushRifeCopies();
+	uint64_t LastRifeCopyFence();
+	uint64_t CompletedRifeCopyFence();
+	void WaitRifeCopyFence(uint64_t value);
+	bool ReserveRifeCudaPresentationSurface(const std::shared_ptr<RifeCudaOutputLease>& source, UINT& sourceSurface, CSize contentSize);
+	bool CanUseRifeCudaOutput();
+	REFERENCE_TIME RifePresentationPreparationLeadTime(REFERENCE_TIME frameInterval) override;
+	bool PrepareRifePresentationSource(UINT sourceSurface, REFERENCE_TIME frameTime) override;
+	ID3D11Device* GetRifeDevice() const { return m_pDevice; }
+	static UINT RifeAlignedDimension(int value, UINT alignment = 32u) { return value > 0 ? AlignRifeDimension(static_cast<UINT>(value), alignment) : 0u; }
+	DXGI_FORMAT GetRifeSurfaceFormat() const;
+	CSize GetRifeContentSize() const;
+	CSize GetRifePresentationContentSize(UINT sourceSurface) const;
+	CSize GetRifeSourceContentSize() const {
+		const auto size = ResolveRifeContentSize(m_srcRectWidth, m_srcRectHeight,
+			m_srcAnamorphic, m_srcAspectRatioX, m_srcAspectRatioY, m_iRotation);
+		return CSize(static_cast<int>(size.width), static_cast<int>(size.height));
+	}
+	CSize GetRifeFrameSize(UINT alignment = 32u) const {
+		const auto content = GetRifeContentSize();
+		const auto size = AlignRifeSize({static_cast<uint32_t>(content.cx), static_cast<uint32_t>(content.cy)}, alignment);
+		return CSize(static_cast<int>(size.width), static_cast<int>(size.height));
+	}
+private:
+	bool TryRifeVideoProcessorUpscale(Tex2D_t& input, ID3D11Texture2D* target, const CRect& contentRect, const CRect& dstRect);
+	HRESULT ResizeRifePresentation(const Tex2D_t& input, ID3D11Texture2D* target, const CRect& contentRect, const CRect& dstRect);
+	Tex2D_t m_TexRifeSharpenInput;
+	CComPtr<ID3D11PixelShader> m_pPSRifeSharpen;
+	CComPtr<ID3D11Buffer> m_pRifeSharpenBounds;
+	bool m_bRifeOutputSharpenApplied = false;
+	Tex2D_t m_TexRifePreparedMaxine;
+	RifePreparedPresentationKey m_RifePreparedMaxineKey;
+	CRect m_RifePreparedMaxineInputRect, m_RifePreparedMaxineDestRect;
+	CSize m_RifePreparedMaxineSize;
+	int m_RifePreparedMaxineMode = -1;
+	bool m_RifePreparedMaxineOversampleClamped = false;
+	std::wstring m_RifePreparedMaxinePipeline, m_RifePreparedMaxineStatus;
+	UINT m_RifeRenderingSurface = UINT_MAX;
 	void UpdatePostScaleTexures();
 	void UpdateUpscalingShaders();
 	void UpdateDownscalingShaders();
@@ -391,11 +622,16 @@ private:
 
 	HRESULT D3D11VPPass(ID3D11Texture2D* pRenderTarget, const CRect& srcRect, const CRect& dstRect, const bool second);
 	HRESULT ConvertColorPass(ID3D11Texture2D* pRenderTarget);
-	HRESULT ResizeShaderPass(const Tex2D_t& Tex, ID3D11Texture2D* pRenderTarget, const CRect& srcRect, const CRect& dstRect, const int rotation);
+	HRESULT ResizeShaderPass(const Tex2D_t& Tex, ID3D11Texture2D* pRenderTarget, const CRect& srcRect, const CRect& dstRect, const int rotation, const bool flip);
 	HRESULT FinalPass(const Tex2D_t& Tex, ID3D11Texture2D* pRenderTarget, const CRect& srcRect, const CRect& dstRect);
 
 	void DrawSubtitles(ID3D11Texture2D* pRenderTarget);
-	HRESULT Process(ID3D11Texture2D* pRenderTarget, const CRect& srcRect, const CRect& dstRect, const bool second);
+	HRESULT Process(ID3D11Texture2D* pRenderTarget, const CRect& srcRect, const CRect& dstRect, const bool second,
+		const bool rifeSourcePreparation = false);
+	DWORD GetRifeVsrInputProbeMode();
+	void UpdateRifeVsrSourceRequest(bool rifeSourcePreparation);
+	bool GetRifeVsrProbeDecoderInput(CComPtr<ID3D11Texture2D>& texture,
+		CComPtr<IMediaSample>& sample, UINT& arraySlice);
 
 	HRESULT AlphaBlt(ID3D11ShaderResourceView* pShaderResource, ID3D11Texture2D* pRenderTarget,
 					 ID3D11Buffer* pVertexBuffer, D3D11_VIEWPORT* pViewPort,
@@ -414,8 +650,11 @@ private:
 	void UpdateStatsStatic() override;
 	//void UpdateStatsPostProc();
 	HRESULT DrawStats(ID3D11Texture2D* pRenderTarget);
+	HRESULT DrawToggleMessage(ID3D11Texture2D* pRenderTarget);
 
 public:
+	void ShowToggleMessage(const std::wstring& message, UINT durationMs);
+
 	// IMFVideoProcessor
 	STDMETHODIMP SetProcAmpValues(DWORD dwFlags, DXVA2_ProcAmpValues *pValues) override;
 

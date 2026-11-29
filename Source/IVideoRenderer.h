@@ -21,6 +21,9 @@
 #pragma once
 
 #include <dxva2api.h>
+#include "RifeRateRules.h"
+#include "RifeSpatialPolicy.h"
+#include "FeatureHotkeys.h"
 
 enum :int {
 	TEXFMT_AUTOINT = 0,
@@ -43,6 +46,191 @@ enum :int {
 	SUPERRES_1440p,
 	SUPERRES_COUNT
 };
+
+enum :int {
+	MAXINE_OPERATION_Disabled = 0,
+	MAXINE_OPERATION_Upscale,
+	MAXINE_OPERATION_Denoise,
+	MAXINE_OPERATION_Deblur,
+	MAXINE_OPERATION_COUNT
+};
+
+enum :int {
+	MAXINE_SOURCE_Auto = 0,
+	MAXINE_SOURCE_Standard,
+	MAXINE_SOURCE_HighBitrate,
+	MAXINE_SOURCE_Bicubic,
+	MAXINE_SOURCE_StreamingMedium,
+	MAXINE_SOURCE_StreamingUltra,
+	MAXINE_SOURCE_COUNT
+};
+
+enum :int {
+	MAXINE_QUALITY_Low = 1,
+	MAXINE_QUALITY_Medium,
+	MAXINE_QUALITY_High,
+	MAXINE_QUALITY_Ultra,
+};
+
+enum :int {
+	MAXINE_SCALE_MatchOutput = 0,
+	MAXINE_SCALE_4_3X = 133,
+	MAXINE_SCALE_1_5X = 150,
+	MAXINE_SCALE_2X = 200,
+	MAXINE_SCALE_3X = 300,
+	MAXINE_SCALE_4X = 400,
+};
+
+enum :int {
+	MAXINE_OVERSAMPLE_Off = 100,
+	MAXINE_OVERSAMPLE_4_3X = 133,
+	MAXINE_OVERSAMPLE_1_5X = 150,
+	MAXINE_OVERSAMPLE_2X = 200,
+};
+
+enum :int {
+	MAXINE_FILTER_Off = 0,
+	MAXINE_FILTER_Low,
+	MAXINE_FILTER_Medium,
+	MAXINE_FILTER_High,
+	MAXINE_FILTER_Ultra,
+	MAXINE_FILTER_COUNT
+};
+
+enum :int {
+	MAXINE_PIPELINE_UpscaleDenoiseDeblur = 0,
+	MAXINE_PIPELINE_UpscaleDeblurDenoise,
+	MAXINE_PIPELINE_DenoiseDeblurUpscale,
+	MAXINE_PIPELINE_DeblurDenoiseUpscale,
+	MAXINE_PIPELINE_DenoiseUpscaleDeblur,
+	MAXINE_PIPELINE_DeblurUpscaleDenoise,
+	MAXINE_PIPELINE_COUNT
+};
+
+constexpr inline int MAXINE_GPU_Auto = -1;
+constexpr inline int MAXINE_AUTO_BITRATE_DEF = 20;
+constexpr inline int MAXINE_AUTO_BITRATE_MIN = 1;
+constexpr inline int MAXINE_AUTO_BITRATE_MAX = 1000;
+
+// Legacy NvOFFRUC settings. Kept temporarily for migration while the production
+// interpolation path moves to RIFE/TensorRT.
+enum :int {
+	FRUC_MODE_Disabled = 0,
+	FRUC_MODE_Double,
+	FRUC_MODE_COUNT
+};
+
+enum :int {
+	FRUC_SOURCE_LIMIT_720p = 0,
+	FRUC_SOURCE_LIMIT_1080p,
+	FRUC_SOURCE_LIMIT_1440p,
+	FRUC_SOURCE_LIMIT_2160p,
+	FRUC_SOURCE_LIMIT_COUNT
+};
+
+enum :int {
+	FRUC_MAX_OUTPUT_60 = 60,
+	FRUC_MAX_OUTPUT_120 = 120,
+	FRUC_MAX_OUTPUT_240 = 240,
+};
+
+constexpr inline int FRUC_GPU_Auto = -1;
+
+// RIFE/TensorRT interpolation settings.
+enum :int {
+	RIFE_MODE_Disabled = 0,
+	RIFE_MODE_ToScreen,
+	RIFE_MODE_Movie2x,
+	RIFE_MODE_Movie2_5x,
+	RIFE_MODE_Movie3x,
+	RIFE_MODE_Movie4x,
+	RIFE_MODE_Movie5x,
+	RIFE_MODE_Fixed60,
+	RIFE_MODE_Fixed72,
+	RIFE_MODE_Fixed90,
+	RIFE_MODE_Fixed120,
+	RIFE_MODE_Custom,
+	RIFE_MODE_COUNT
+};
+
+enum :int {
+	RIFE_SCENE_NVOF = 0,
+	RIFE_SCENE_Image,
+	RIFE_SCENE_Disabled,
+	RIFE_SCENE_SVPflow1, // append: preserve existing saved setting values
+	RIFE_SCENE_COUNT
+};
+
+enum :int {
+	RIFE_SCENE_PROCESS_Blend = 0,
+	RIFE_SCENE_PROCESS_Repeat,
+	RIFE_SCENE_PROCESS_COUNT
+};
+
+enum :int {
+	RIFE_DUPLICATES_Keep = 0,
+	RIFE_DUPLICATES_RemoveEveryOther,
+	RIFE_DUPLICATES_COUNT
+};
+
+enum :int {
+	RIFE_MODEL_46 = 46,
+	RIFE_MODEL_44 = 44,
+	RIFE_MODEL_415_LITE = 4151,
+	RIFE_MODEL_425_LITE = 4251,
+	RIFE_MODEL_MAXINE = 10000,
+};
+
+// Models whose exports have a separate image encoder that can be reused for
+// every target time of one source pair (4.4 and 4.6 have none).
+constexpr inline bool RifeModelSupportsFeatureReuse(const int model) noexcept
+{
+	return model == RIFE_MODEL_415_LITE || model == RIFE_MODEL_425_LITE;
+}
+
+// Shared flow: estimated once per source pair, on the measured 4.25 Lite path only.
+// Faster than estimating per target, but motion within a pair becomes a straight line.
+enum RifeFlowReuse_t {
+	RIFE_FLOW_REUSE_Off = 0,
+	RIFE_FLOW_REUSE_Coarse,	// blocks 0-3 per pair, the finest block per target
+	RIFE_FLOW_REUSE_Retime,	// every block per pair, only warp and blend per target
+};
+
+constexpr inline bool RifeModelSupportsFlowReuse(const int model) noexcept
+{
+	return model == RIFE_MODEL_425_LITE;
+}
+
+constexpr inline int RIFE_GPU_Auto = -1;
+constexpr inline int RIFE_CUSTOM_FPS_DEF = 60;
+constexpr inline int RIFE_CUSTOM_FPS_MIN = 24;
+constexpr inline int RIFE_CUSTOM_FPS_MAX = 240;
+constexpr inline int RIFE_GPU_THREADS_DEF = 2;
+constexpr inline int RIFE_GPU_THREADS_MIN = 1;
+constexpr inline int RIFE_GPU_THREADS_MAX = 3;
+// Fast-motion hold: displacement per source pair, percent of picture width.
+constexpr inline int RIFE_FAST_MOTION_DEF = 10;
+constexpr inline int RIFE_FAST_MOTION_MIN = 1;
+constexpr inline int RIFE_FAST_MOTION_MAX = 50;
+
+// Optional SDR-to-SDR perceptual enhancement (Direct3D 11, SDR sources only).
+enum :int {
+	SDR_ENHANCE_Off = 0,
+	SDR_ENHANCE_On,
+	SDR_ENHANCE_Split, // A/B: unprocessed left half, enhanced right half
+	SDR_ENHANCE_COUNT
+};
+
+constexpr inline int SDR_ENHANCE_CONTRAST_MIN = -50;
+constexpr inline int SDR_ENHANCE_CONTRAST_MAX = 50;
+constexpr inline int SDR_ENHANCE_CONTRAST_DEF = 15;
+constexpr inline int SDR_ENHANCE_PIVOT_MIN = 5;
+constexpr inline int SDR_ENHANCE_PIVOT_MAX = 95;
+constexpr inline int SDR_ENHANCE_PIVOT_DEF = 20;
+constexpr inline int SDR_ENHANCE_VIBRANCE_MIN = -50;
+constexpr inline int SDR_ENHANCE_VIBRANCE_MAX = 100;
+constexpr inline int SDR_ENHANCE_VIBRANCE_DEF = 25;
+constexpr inline int SDR_ENHANCE_SKIN_DEF = 50;
 
 enum :int {
 	CHROMA_Nearest = 0,
@@ -154,12 +342,70 @@ struct Settings_t {
 	bool bHdrLocalMeasurePeak;
 	int  iHdrDoviToneMappingType; // 6 = ST 2094-10, 0 = the HDR method
 	int iHdrDisplayMaxNits;
+	int iMaxineOperation;
+	int iMaxineSourceMode;
+	int iMaxineQuality;
+	int iMaxineScale;
+	int iMaxineOversample;
+	int iMaxineSourceLimit;
+	int iMaxineDenoise;
+	int iMaxineDeblur;
+	int iMaxinePipeline;
+	int iMaxineGPU;
+	int iMaxineAutoBitrate;
+
+	// Legacy NvOFFRUC settings retained for one-way migration.
+	int iFrameInterpolationMode;
+	int iFrameInterpolationSourceLimit;
+	int iFrameInterpolationMaxOutput;
+	int iFrameInterpolationGPU;
+	bool bFrameInterpolationFallback;
+
+	// RIFE settings.
+	int iRifeMode;
+	int iRifeCustomFps;
+	int iRifeGpuThreads;
+	int iRifeModel;
+	int iRifeGPU;
+	bool bRifePerformanceBoost;
+	int iRifeSceneDetection;
+	int iRifeSceneProcessing;
+	int iRifeDuplicateRemoval;
+	RifeRateRules rifeRules;
+	bool bDetailedStats;
+	int iMaxineStrength; // VSR effect strength, percent; appended to preserve existing offsets.
+	int iMaxineAmount; // Normal resize/Maxine pipeline mix, percent.
+	int iRifeSceneThreshold; // Image-difference percent; appended to preserve existing offsets.
+	int iRifeProcessingResolution; // Appended: preserve earlier settings layout.
+	int iRifeProcessingLimit; // Maximum short edge in pixels, preserving aspect.
+	bool bRifePreservePrecision;
+	bool bRifeFeatureReuse;
+	// SDR enhancement, appended to preserve the existing layout. Percentages.
+	int iSdrEnhanceMode;
+	int iSdrEnhanceContrast;
+	int iSdrEnhancePivot;
+	int iSdrEnhanceVibrance;
+	int iSdrEnhanceSkinProtection;
+	// Renderer hotkeys (FeatureHotkeys.h packing; 0 = none) and the modes
+	// they restore when switching a feature back on.
+	int iHotkeyMaxine;
+	int iHotkeyRife;
+	int iHotkeySdrEnhance;
+	int iMaxineLastOperation;
+	int iRifeLastMode;
+	int iSdrEnhanceLastMode;
+	int iRifeFlowReuse;
+	bool bRifeVsrFirst; // RTX VSR upscales source frames before RIFE.
+	bool bRifeOutputSharpen;
+	bool bRifeHoldLongGaps;
+	bool bRifeHoldFastMotion;
+	int iRifeFastMotionLimit;
 
 	Settings_t() {
 		SetDefault();
 	}
 
-	void SetDefault() {
+	void SetMainPageDefault() {
 		if (IsWindows8OrGreater()) {
 			bUseD3D11                   = true;
 		} else {
@@ -212,6 +458,82 @@ struct Settings_t {
 		bSdrPeakSceneCuts               = false;
 		iHdrOsdBrightness               = 0;
 		iSDRDisplayNits                 = SDR_NITS_DEF;
+	}
+
+	void SetDefault() {
+		SetMainPageDefault();
+
+		iMaxineOperation                = MAXINE_OPERATION_Disabled;
+		iMaxineSourceMode               = MAXINE_SOURCE_Auto;
+		iMaxineQuality                  = MAXINE_QUALITY_High;
+		iMaxineScale                    = MAXINE_SCALE_MatchOutput;
+		iMaxineOversample               = MAXINE_OVERSAMPLE_Off;
+		iMaxineSourceLimit              = SUPERRES_1080p;
+		iMaxineDenoise                  = MAXINE_FILTER_Off;
+		iMaxineDeblur                   = MAXINE_FILTER_Off;
+		iMaxinePipeline                 = MAXINE_PIPELINE_UpscaleDenoiseDeblur;
+		iMaxineGPU                      = MAXINE_GPU_Auto;
+		iMaxineAutoBitrate              = MAXINE_AUTO_BITRATE_DEF;
+		iMaxineStrength                 = 100;
+		iMaxineAmount                   = 100;
+
+		iFrameInterpolationMode         = FRUC_MODE_Disabled;
+		iFrameInterpolationSourceLimit  = FRUC_SOURCE_LIMIT_1080p;
+		iFrameInterpolationMaxOutput    = FRUC_MAX_OUTPUT_60;
+		iFrameInterpolationGPU          = FRUC_GPU_Auto;
+		bFrameInterpolationFallback     = true;
+
+		iRifeMode                       = RIFE_MODE_Disabled;
+		iRifeCustomFps                  = RIFE_CUSTOM_FPS_DEF;
+		iRifeGpuThreads                 = RIFE_GPU_THREADS_DEF;
+		iRifeModel                      = RIFE_MODEL_425_LITE;
+		iRifeGPU                        = RIFE_GPU_Auto;
+		bRifePerformanceBoost           = false;
+		bRifePreservePrecision          = false;
+		bRifeFeatureReuse               = true;
+		iRifeFlowReuse                  = RIFE_FLOW_REUSE_Coarse;
+		bRifeVsrFirst                   = true;
+		bRifeOutputSharpen              = false;
+		bRifeHoldLongGaps               = false;
+		bRifeHoldFastMotion             = false;
+		iRifeFastMotionLimit            = RIFE_FAST_MOTION_DEF;
+		iRifeSceneDetection             = RIFE_SCENE_SVPflow1;
+		iRifeProcessingResolution       = RIFE_RESOLUTION_Source;
+		iRifeProcessingLimit            = RifeProcessingLimitDefault;
+		iRifeSceneThreshold             = 15;
+		iRifeSceneProcessing            = RIFE_SCENE_PROCESS_Repeat;
+		iRifeDuplicateRemoval           = RIFE_DUPLICATES_Keep;
+		rifeRules                       = {};
+		bDetailedStats                  = false;
+
+		SetSdrEnhanceDefault();
+		SetFeatureHotkeyDefault();
+		iMaxineLastOperation            = MAXINE_OPERATION_Upscale;
+		iRifeLastMode                   = RIFE_MODE_Movie2x;
+		iSdrEnhanceLastMode             = SDR_ENHANCE_On;
+	}
+
+	void SetSdrEnhanceDefault() {
+		iSdrEnhanceMode                 = SDR_ENHANCE_Off;
+		iSdrEnhanceContrast             = SDR_ENHANCE_CONTRAST_DEF;
+		iSdrEnhancePivot                = SDR_ENHANCE_PIVOT_DEF;
+		iSdrEnhanceVibrance             = SDR_ENHANCE_VIBRANCE_DEF;
+		iSdrEnhanceSkinProtection       = SDR_ENHANCE_SKIN_DEF;
+	}
+
+	void SetFeatureHotkeyDefault() {
+		iHotkeyMaxine                   = FeatureHotkeyDefault(FEATURE_HOTKEY_Maxine);
+		iHotkeyRife                     = FeatureHotkeyDefault(FEATURE_HOTKEY_Rife);
+		iHotkeySdrEnhance               = FeatureHotkeyDefault(FEATURE_HOTKEY_SdrEnhance);
+	}
+
+	int& FeatureHotkey(int feature) {
+		return feature == FEATURE_HOTKEY_Maxine ? iHotkeyMaxine
+			: feature == FEATURE_HOTKEY_Rife ? iHotkeyRife : iHotkeySdrEnhance;
+	}
+
+	int FeatureHotkey(int feature) const {
+		return const_cast<Settings_t*>(this)->FeatureHotkey(feature);
 	}
 };
 

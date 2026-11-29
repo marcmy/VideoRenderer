@@ -23,6 +23,11 @@
 #include "Helper.h"
 #include "DisplayConfig.h"
 #include "PropPage.h"
+#include "RifeSettingsDialog.h"
+#include "SdrEnhanceDialog.h"
+#include "FeatureHotkeyDialog.h"
+#include "SettingsDialogTheme.h"
+#include "NvidiaMaxineVSR.h"
 
 void SetCursor(HWND hWnd, LPCWSTR lpCursorName)
 {
@@ -65,6 +70,297 @@ void ComboBox_SelectByItemData(HWND hWnd, int nIDComboBox, LONG_PTR data)
 	}
 }
 
+namespace {
+
+void CopyMaxineSettings(Settings_t& dst, const Settings_t& src)
+{
+	dst.iMaxineOperation = src.iMaxineOperation;
+	dst.iMaxineSourceMode = src.iMaxineSourceMode;
+	dst.iMaxineQuality = src.iMaxineQuality;
+	dst.iMaxineScale = src.iMaxineScale;
+	dst.iMaxineOversample = src.iMaxineOversample;
+	dst.iMaxineSourceLimit = src.iMaxineSourceLimit;
+	dst.iMaxineDenoise = src.iMaxineDenoise;
+	dst.iMaxineDeblur = src.iMaxineDeblur;
+	dst.iMaxinePipeline = src.iMaxinePipeline;
+	dst.iMaxineGPU = src.iMaxineGPU;
+	dst.iMaxineAutoBitrate = src.iMaxineAutoBitrate;
+	dst.iMaxineStrength = 100;
+	dst.iMaxineAmount = src.iMaxineAmount;
+}
+
+bool MaxineSettingsEqual(const Settings_t& a, const Settings_t& b)
+{
+	return a.iMaxineOperation == b.iMaxineOperation
+		&& a.iMaxineSourceMode == b.iMaxineSourceMode
+		&& a.iMaxineQuality == b.iMaxineQuality
+		&& a.iMaxineScale == b.iMaxineScale
+		&& a.iMaxineOversample == b.iMaxineOversample
+		&& a.iMaxineSourceLimit == b.iMaxineSourceLimit
+		&& a.iMaxineDenoise == b.iMaxineDenoise
+		&& a.iMaxineDeblur == b.iMaxineDeblur
+		&& a.iMaxinePipeline == b.iMaxinePipeline
+		&& a.iMaxineGPU == b.iMaxineGPU
+		&& a.iMaxineAutoBitrate == b.iMaxineAutoBitrate
+		&& a.iMaxineStrength == b.iMaxineStrength
+		&& a.iMaxineAmount == b.iMaxineAmount;
+}
+
+void PopulateMaxineCombo(HWND hwnd, int id, std::initializer_list<std::pair<LPCWSTR, LONG_PTR>> items)
+{
+	SendDlgItemMessageW(hwnd, id, CB_RESETCONTENT, 0, 0);
+	for (const auto& [label, value] : items) {
+		ComboBox_AddStringData(hwnd, id, label, value);
+	}
+}
+
+void EnableMaxineDialogControls(HWND hwnd)
+{
+	const LONG_PTR operation = ComboBox_GetCurItemData(hwnd, IDC_MAXINE_OPERATION);
+	const LONG_PTR sourceMode = ComboBox_GetCurItemData(hwnd, IDC_MAXINE_SOURCE_MODE);
+	const LONG_PTR scale = ComboBox_GetCurItemData(hwnd, IDC_MAXINE_SCALE);
+	const bool enabled = operation != MAXINE_OPERATION_Disabled;
+	const bool upscale = operation == MAXINE_OPERATION_Upscale;
+	const bool denoiseOnly = operation == MAXINE_OPERATION_Denoise;
+	const bool deblurOnly = operation == MAXINE_OPERATION_Deblur;
+
+	for (const int id : {IDC_MAXINE_SOURCE_MODE, IDC_STATIC_MAXINE_QUALITY, IDC_MAXINE_QUALITY,
+		IDC_STATIC_MAXINE_SCALE, IDC_MAXINE_SCALE, IDC_STATIC_MAXINE_PIPELINE, IDC_MAXINE_PIPELINE}) {
+		EnableWindow(GetDlgItem(hwnd, id), enabled && upscale);
+	}
+	const bool selectableQuality = enabled && upscale && sourceMode != MAXINE_SOURCE_Bicubic
+		&& sourceMode != MAXINE_SOURCE_StreamingMedium && sourceMode != MAXINE_SOURCE_StreamingUltra;
+	EnableWindow(GetDlgItem(hwnd, IDC_MAXINE_QUALITY), selectableQuality);
+	EnableWindow(GetDlgItem(hwnd, IDC_STATIC_MAXINE_QUALITY), selectableQuality);
+	EnableWindow(GetDlgItem(hwnd, IDC_MAXINE_AMOUNT), enabled && upscale && sourceMode != MAXINE_SOURCE_Bicubic);
+	EnableWindow(GetDlgItem(hwnd, IDC_STATIC_MAXINE_AMOUNT), enabled && upscale && sourceMode != MAXINE_SOURCE_Bicubic);
+	EnableWindow(GetDlgItem(hwnd, IDC_STATIC_MAXINE_OVERSAMPLE), enabled && upscale && scale == MAXINE_SCALE_MatchOutput);
+	EnableWindow(GetDlgItem(hwnd, IDC_MAXINE_OVERSAMPLE), enabled && upscale && scale == MAXINE_SCALE_MatchOutput);
+	EnableWindow(GetDlgItem(hwnd, IDC_MAXINE_SOURCE_LIMIT), enabled);
+	EnableWindow(GetDlgItem(hwnd, IDC_MAXINE_DENOISE), enabled && (upscale || denoiseOnly));
+	EnableWindow(GetDlgItem(hwnd, IDC_MAXINE_DEBLUR), enabled && (upscale || deblurOnly));
+	EnableWindow(GetDlgItem(hwnd, IDC_MAXINE_GPU), enabled);
+	EnableWindow(GetDlgItem(hwnd, IDC_STATIC_MAXINE_AUTO_BITRATE), enabled && upscale && sourceMode == MAXINE_SOURCE_Auto);
+	EnableWindow(GetDlgItem(hwnd, IDC_MAXINE_AUTO_BITRATE), enabled && upscale && sourceMode == MAXINE_SOURCE_Auto);
+}
+
+void PopulateMaxineSourceModes(HWND hwnd, int gpu, int selectedMode)
+{
+	PopulateMaxineCombo(hwnd, IDC_MAXINE_SOURCE_MODE, {
+		{L"Automatic from reported source bitrate", MAXINE_SOURCE_Auto},
+		{L"Standard, compressed video", MAXINE_SOURCE_Standard},
+		{L"High bitrate / clean source", MAXINE_SOURCE_HighBitrate},
+		{L"Bicubic baseline, no AI enhancement", MAXINE_SOURCE_Bicubic},
+	});
+	if (MaxineSupportsStreamingVSR(gpu)) {
+		const HWND combo = GetDlgItem(hwnd, IDC_MAXINE_SOURCE_MODE);
+		for (const auto& [label, mode] : {std::pair{L"Streaming Medium", MAXINE_SOURCE_StreamingMedium},
+				std::pair{L"Streaming Ultra", MAXINE_SOURCE_StreamingUltra}}) {
+			const LRESULT index = SendMessageW(combo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(label));
+			if (index >= 0) SendMessageW(combo, CB_SETITEMDATA, index, mode);
+		}
+	} else if (selectedMode == MAXINE_SOURCE_StreamingMedium || selectedMode == MAXINE_SOURCE_StreamingUltra) {
+		selectedMode = MAXINE_SOURCE_Standard;
+	}
+	ComboBox_SelectByItemData(hwnd, IDC_MAXINE_SOURCE_MODE, selectedMode);
+}
+
+void SetMaxineDialogControls(HWND hwnd, const Settings_t& settings)
+{
+	ComboBox_SelectByItemData(hwnd, IDC_MAXINE_OPERATION, settings.iMaxineOperation);
+	PopulateMaxineSourceModes(hwnd, settings.iMaxineGPU, settings.iMaxineSourceMode);
+	ComboBox_SelectByItemData(hwnd, IDC_MAXINE_QUALITY, settings.iMaxineQuality);
+	ComboBox_SelectByItemData(hwnd, IDC_MAXINE_SCALE, settings.iMaxineScale);
+	ComboBox_SelectByItemData(hwnd, IDC_MAXINE_OVERSAMPLE, settings.iMaxineOversample);
+	ComboBox_SelectByItemData(hwnd, IDC_MAXINE_SOURCE_LIMIT, settings.iMaxineSourceLimit);
+	ComboBox_SelectByItemData(hwnd, IDC_MAXINE_DENOISE, settings.iMaxineDenoise);
+	ComboBox_SelectByItemData(hwnd, IDC_MAXINE_DEBLUR, settings.iMaxineDeblur);
+	ComboBox_SelectByItemData(hwnd, IDC_MAXINE_PIPELINE, settings.iMaxinePipeline);
+	ComboBox_SelectByItemData(hwnd, IDC_MAXINE_GPU, settings.iMaxineGPU);
+	SetDlgItemInt(hwnd, IDC_MAXINE_AUTO_BITRATE, settings.iMaxineAutoBitrate, FALSE);
+	SetDlgItemInt(hwnd, IDC_MAXINE_AMOUNT, settings.iMaxineAmount, FALSE);
+	EnableMaxineDialogControls(hwnd);
+}
+
+void InitializeMaxineDialog(HWND hwnd, const Settings_t& settings)
+{
+	PopulateMaxineCombo(hwnd, IDC_MAXINE_OPERATION, {
+		{L"Disabled", MAXINE_OPERATION_Disabled},
+		{L"Upscale, with optional cleanup passes", MAXINE_OPERATION_Upscale},
+		{L"Denoise only, keep source resolution", MAXINE_OPERATION_Denoise},
+		{L"Deblur only, keep source resolution", MAXINE_OPERATION_Deblur},
+	});
+	PopulateMaxineCombo(hwnd, IDC_MAXINE_QUALITY, {
+		{L"Low", MAXINE_QUALITY_Low},
+		{L"Medium", MAXINE_QUALITY_Medium},
+		{L"High", MAXINE_QUALITY_High},
+		{L"Ultra", MAXINE_QUALITY_Ultra},
+	});
+	PopulateMaxineCombo(hwnd, IDC_MAXINE_SCALE, {
+		{L"Match player output", MAXINE_SCALE_MatchOutput},
+		{L"1.33x (4/3)", MAXINE_SCALE_4_3X},
+		{L"1.5x", MAXINE_SCALE_1_5X},
+		{L"2x", MAXINE_SCALE_2X},
+		{L"3x", MAXINE_SCALE_3X},
+		{L"4x", MAXINE_SCALE_4X},
+	});
+	PopulateMaxineCombo(hwnd, IDC_MAXINE_OVERSAMPLE, {
+		{L"Off", MAXINE_OVERSAMPLE_Off},
+		{L"1.33x (4/3)", MAXINE_OVERSAMPLE_4_3X},
+		{L"1.5x", MAXINE_OVERSAMPLE_1_5X},
+		{L"2x", MAXINE_OVERSAMPLE_2X},
+	});
+	PopulateMaxineCombo(hwnd, IDC_MAXINE_SOURCE_LIMIT, {
+		{L"Disabled", SUPERRES_Disable},
+		{L"SD or lower", SUPERRES_SD},
+		{L"720p or lower", SUPERRES_720p},
+		{L"1080p or lower", SUPERRES_1080p},
+		{L"1440p or lower", SUPERRES_1440p},
+	});
+	for (const int id : {IDC_MAXINE_DENOISE, IDC_MAXINE_DEBLUR}) {
+		PopulateMaxineCombo(hwnd, id, {
+			{L"Off", MAXINE_FILTER_Off},
+			{L"Low", MAXINE_FILTER_Low},
+			{L"Medium", MAXINE_FILTER_Medium},
+			{L"High", MAXINE_FILTER_High},
+			{L"Ultra", MAXINE_FILTER_Ultra},
+		});
+	}
+	PopulateMaxineCombo(hwnd, IDC_MAXINE_PIPELINE, {
+		{L"Upscale -> Denoise -> Deblur", MAXINE_PIPELINE_UpscaleDenoiseDeblur},
+		{L"Upscale -> Deblur -> Denoise", MAXINE_PIPELINE_UpscaleDeblurDenoise},
+		{L"Denoise -> Deblur -> Upscale", MAXINE_PIPELINE_DenoiseDeblurUpscale},
+		{L"Deblur -> Denoise -> Upscale", MAXINE_PIPELINE_DeblurDenoiseUpscale},
+		{L"Denoise -> Upscale -> Deblur", MAXINE_PIPELINE_DenoiseUpscaleDeblur},
+		{L"Deblur -> Upscale -> Denoise", MAXINE_PIPELINE_DeblurUpscaleDenoise},
+	});
+	PopulateMaxineCombo(hwnd, IDC_MAXINE_GPU, {
+		{L"Auto", MAXINE_GPU_Auto},
+		{L"GPU 0", 0}, {L"GPU 1", 1}, {L"GPU 2", 2}, {L"GPU 3", 3},
+		{L"GPU 4", 4}, {L"GPU 5", 5}, {L"GPU 6", 6}, {L"GPU 7", 7},
+	});
+	SetMaxineDialogControls(hwnd, settings);
+}
+
+bool ReadMaxineDialog(HWND hwnd, Settings_t& settings)
+{
+	auto ReadCombo = [hwnd](int id) -> int {
+		return static_cast<int>(ComboBox_GetCurItemData(hwnd, id));
+	};
+
+	settings.iMaxineOperation = ReadCombo(IDC_MAXINE_OPERATION);
+	settings.iMaxineSourceMode = ReadCombo(IDC_MAXINE_SOURCE_MODE);
+	settings.iMaxineQuality = ReadCombo(IDC_MAXINE_QUALITY);
+	settings.iMaxineScale = ReadCombo(IDC_MAXINE_SCALE);
+	settings.iMaxineOversample = ReadCombo(IDC_MAXINE_OVERSAMPLE);
+	settings.iMaxineSourceLimit = ReadCombo(IDC_MAXINE_SOURCE_LIMIT);
+	settings.iMaxineDenoise = ReadCombo(IDC_MAXINE_DENOISE);
+	settings.iMaxineDeblur = ReadCombo(IDC_MAXINE_DEBLUR);
+	settings.iMaxinePipeline = ReadCombo(IDC_MAXINE_PIPELINE);
+	settings.iMaxineGPU = ReadCombo(IDC_MAXINE_GPU);
+
+	BOOL valid = FALSE;
+	const UINT bitrate = GetDlgItemInt(hwnd, IDC_MAXINE_AUTO_BITRATE, &valid, FALSE);
+	if (!valid || bitrate < MAXINE_AUTO_BITRATE_MIN || bitrate > MAXINE_AUTO_BITRATE_MAX) {
+		MessageBoxW(hwnd, L"Enter an automatic high-bitrate threshold from 1 to 1000 Mbps.",
+			L"AI upscaling", MB_OK | MB_ICONERROR);
+		return false;
+	}
+	settings.iMaxineAutoBitrate = static_cast<int>(bitrate);
+	settings.iMaxineStrength = 100; // AI amount is the sole strength control.
+	const UINT amount = GetDlgItemInt(hwnd, IDC_MAXINE_AMOUNT, &valid, FALSE);
+	if (!valid || amount > 100) {
+		MessageBoxW(hwnd, L"Enter an AI amount from 0 to 100 percent.",
+			L"AI upscaling", MB_OK | MB_ICONERROR);
+		return false;
+	}
+	settings.iMaxineAmount = static_cast<int>(amount);
+
+	if (settings.iMaxineOperation == MAXINE_OPERATION_Denoise
+			&& settings.iMaxineDenoise == MAXINE_FILTER_Off) {
+		MessageBoxW(hwnd, L"Choose a denoise strength for Denoise-only operation.",
+			L"AI upscaling", MB_OK | MB_ICONERROR);
+		return false;
+	}
+	if (settings.iMaxineOperation == MAXINE_OPERATION_Deblur
+			&& settings.iMaxineDeblur == MAXINE_FILTER_Off) {
+		MessageBoxW(hwnd, L"Choose a deblur strength for Deblur-only operation.",
+			L"AI upscaling", MB_OK | MB_ICONERROR);
+		return false;
+	}
+	return true;
+}
+
+constexpr SettingsTooltip kMaxineTooltips[] = {
+	{IDC_MAXINE_OPERATION, L"What Maxine does: upscale, with optional cleanup passes, or only denoise or deblur at the source's resolution."},
+	{IDC_MAXINE_SOURCE_MODE, L"Which upscaling model to use. Standard suits compressed video and High bitrate suits clean sources. Automatic chooses by the reported bitrate. Bicubic has no AI, for comparison."},
+	{IDC_MAXINE_QUALITY, L"Higher levels use more of the GPU and may process more strongly. High is the recommended starting point."},
+	{IDC_MAXINE_AMOUNT, L"How much of Maxine's result to use: 0 is a normal resize and 100 is all Maxine."},
+	{IDC_MAXINE_SCALE, L"The size Maxine upscales to. Match player output avoids making a frame larger than the player needs."},
+	{IDC_MAXINE_OVERSAMPLE, L"Upscales above the player's output, then downsamples to fit. It can improve fine detail, but uses much more GPU and VRAM. Needs Output size set to Match player output."},
+	{IDC_MAXINE_SOURCE_LIMIT, L"Video larger than this skips Maxine, so sources that are already sharp don't cost GPU time."},
+	{IDC_MAXINE_DENOISE, L"Removes noise and compression artifacts. Strong settings can also remove real texture, so start low."},
+	{IDC_MAXINE_DEBLUR, L"Reduces blur. Strong settings can exaggerate edges or add halos, so start low."},
+	{IDC_MAXINE_PIPELINE, L"The order of the passes. Cleaning before upscaling stops artifacts being enlarged, and cleaning after gives the filters more pixels to work with."},
+	{IDC_MAXINE_GPU, L"Which NVIDIA GPU runs Maxine. Auto suits a single-GPU system. The number may differ from Task Manager's."},
+	{IDC_MAXINE_AUTO_BITRATE, L"With Source type on Automatic, video at or above this bitrate uses High bitrate. Lower bitrates, and video that reports none, use Standard."},
+	{IDC_BUTTON_MAXINE_DEFAULTS, L"Put these settings back to their defaults. Nothing is saved until you press OK."},
+};
+
+INT_PTR CALLBACK MaxineSettingsDlgProc(HWND hwnd, UINT message, WPARAM wParam, LPARAM lParam)
+{
+	auto* settings = reinterpret_cast<Settings_t*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+
+	switch (message) {
+	case WM_INITDIALOG:
+		settings = reinterpret_cast<Settings_t*>(lParam);
+		SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(settings));
+		InitializeSettingsDialogTheme(hwnd);
+		AddSettingsTooltips(hwnd, kMaxineTooltips);
+		InitializeMaxineDialog(hwnd, *settings);
+		return TRUE;
+
+	case WM_COMMAND:
+		switch (LOWORD(wParam)) {
+		case IDC_MAXINE_GPU:
+			if (HIWORD(wParam) == CBN_SELCHANGE) {
+				PopulateMaxineSourceModes(hwnd, static_cast<int>(ComboBox_GetCurItemData(hwnd, IDC_MAXINE_GPU)),
+					static_cast<int>(ComboBox_GetCurItemData(hwnd, IDC_MAXINE_SOURCE_MODE)));
+				EnableMaxineDialogControls(hwnd);
+				return TRUE;
+			}
+			break;
+		case IDC_MAXINE_OPERATION:
+		case IDC_MAXINE_SOURCE_MODE:
+		case IDC_MAXINE_SCALE:
+			if (HIWORD(wParam) == CBN_SELCHANGE) {
+				EnableMaxineDialogControls(hwnd);
+				return TRUE;
+			}
+			break;
+		case IDC_BUTTON_MAXINE_DEFAULTS:
+			if (HIWORD(wParam) == BN_CLICKED) {
+				Settings_t defaults;
+				CopyMaxineSettings(*settings, defaults);
+				SetMaxineDialogControls(hwnd, *settings);
+				return TRUE;
+			}
+			break;
+		case IDOK:
+			if (ReadMaxineDialog(hwnd, *settings)) {
+				EndDialog(hwnd, IDOK);
+			}
+			return TRUE;
+		case IDCANCEL:
+			EndDialog(hwnd, IDCANCEL);
+			return TRUE;
+		}
+		break;
+	}
+	return FALSE;
+}
+
+} // namespace
 
 // CVRMainPPage
 
@@ -160,11 +456,15 @@ void CVRMainPPage::EnableControls()
 		GetDlgItem(IDC_COMBO7).EnableWindow(bEnable);
 		GetDlgItem(IDC_STATIC6).EnableWindow(bEnable);
 		GetDlgItem(IDC_SLIDER1).EnableWindow(bEnable);
-		GetDlgItem(IDC_STATIC7).EnableWindow(bEnable && m_SetsPP.bVPScaling);
-		GetDlgItem(IDC_COMBO8).EnableWindow(bEnable && m_SetsPP.bVPScaling);
+		const BOOL bEnableSuperRes = bEnable && m_SetsPP.bVPScaling;
+		GetDlgItem(IDC_STATIC7).EnableWindow(bEnableSuperRes);
+		GetDlgItem(IDC_COMBO8).EnableWindow(bEnableSuperRes);
 #ifdef _WIN64
+		GetDlgItem(IDC_BUTTON_MAXINE).EnableWindow(bEnable);
+		GetDlgItem(IDC_BUTTON_FRAMEINTERPOLATION).EnableWindow(bEnable);
 		GetDlgItem(IDC_CHECK19).EnableWindow(bEnable && (m_SetsPP.bHdrPassthrough || m_SetsPP.bHdrLocalToneMapping));
 #endif
+		GetDlgItem(IDC_BUTTON_SDR_ENHANCE).EnableWindow(bEnable);
 	}
 
 	GetDlgItem(IDC_STATIC_SDRTM).EnableWindow(m_SetsPP.bConvertToSdr);
@@ -177,6 +477,38 @@ void CVRMainPPage::EnableControls()
 	GetDlgItem(IDC_STATIC_DVTM).EnableWindow(bLocal);
 	GetDlgItem(IDC_COMBO_DVTM).EnableWindow(bLocal);
 	GetDlgItem(IDC_CHECK20).EnableWindow(bLocal);
+}
+
+bool CVRMainPPage::ShowMaxineSettings()
+{
+	Settings_t candidate = m_SetsPP;
+	const INT_PTR result = DialogBoxParamW(g_hInst, MAKEINTRESOURCEW(IDD_MAXINESETTINGS),
+		m_hWnd, MaxineSettingsDlgProc, reinterpret_cast<LPARAM>(&candidate));
+	if (result == -1) {
+		MessageBoxW(L"The AI upscaling window could not be opened.", L"MPC Video Renderer",
+			MB_OK | MB_ICONERROR);
+		return false;
+	}
+	if (result != IDOK || MaxineSettingsEqual(candidate, m_SetsPP)) {
+		return false;
+	}
+	CopyMaxineSettings(m_SetsPP, candidate);
+	return true;
+}
+
+bool CVRMainPPage::ShowFrameInterpolationSettings()
+{
+	return ShowRifeFrameInterpolationSettings(m_hWnd, g_hInst, m_SetsPP);
+}
+
+bool CVRMainPPage::ShowSdrEnhanceSettings()
+{
+	return ::ShowSdrEnhanceSettings(m_hWnd, g_hInst, m_SetsPP);
+}
+
+bool CVRMainPPage::ShowFeatureHotkeySettings()
+{
+	return ::ShowFeatureHotkeySettings(m_hWnd, g_hInst, m_SetsPP);
 }
 
 HRESULT CVRMainPPage::OnConnect(IUnknown *pUnk)
@@ -229,12 +561,16 @@ HRESULT CVRMainPPage::OnActivate()
 		GetDlgItem(IDC_SLIDER1).EnableWindow(FALSE);
 		GetDlgItem(IDC_STATIC7).EnableWindow(FALSE);
 		GetDlgItem(IDC_COMBO8).EnableWindow(FALSE);
+		GetDlgItem(IDC_BUTTON_MAXINE).EnableWindow(FALSE);
+		GetDlgItem(IDC_BUTTON_FRAMEINTERPOLATION).EnableWindow(FALSE);
 		GetDlgItem(IDC_CHECK19).EnableWindow(FALSE);
 	}
 
 #ifndef _WIN64
 	GetDlgItem(IDC_STATIC7).EnableWindow(FALSE);
 	GetDlgItem(IDC_COMBO8).EnableWindow(FALSE);
+	GetDlgItem(IDC_BUTTON_MAXINE).EnableWindow(FALSE);
+	GetDlgItem(IDC_BUTTON_FRAMEINTERPOLATION).EnableWindow(FALSE);
 	GetDlgItem(IDC_CHECK19).EnableWindow(FALSE);
 #endif
 
@@ -320,10 +656,8 @@ HRESULT CVRMainPPage::OnActivate()
 		L"It works fast, but it's not always good.\n"
 		"Disable it if you want to use shaders for resizing.");
 	AddHint(IDC_COMBO8,
-		L"Available for Direct3D 11.\n"
-		"Requires hardware and driver support:\n"
-		"- Intel Graphics UHD 610 or later\n"
-		"- Nvidia RTX (x64 only)");
+		L"Sets the maximum source resolution for hardware video-processor\n"
+		L"Super Resolution. Maxine has its own source limit.");
 	AddHint(IDC_CHECK19,
 		L"Available for Direct3D 11.\n"
 		"Requires hardware and driver support:\n"
@@ -354,6 +688,22 @@ HRESULT CVRMainPPage::OnActivate()
 	AddHint(IDC_COMBO4,
 		L"'Flip' is more efficient, but 'Discard' may work\n"
 		"more correctly in some rare situations.");
+
+	AddHint(IDC_BUTTON_MAXINE,
+		L"Opens the AI upscaling window.\n"
+		L"Maxine is available in the 64-bit Direct3D 11 renderer.");
+
+	AddHint(IDC_BUTTON_HOTKEYS,
+		L"Keyboard shortcuts that switch Maxine, RIFE and SDR enhancement on and off\n"
+		L"during playback (defaults Ctrl+Alt+M, Ctrl+Alt+F and Ctrl+Alt+E).");
+
+	AddHint(IDC_BUTTON_SDR_ENHANCE,
+		L"Optional tone curve and vibrance for SDR video on SDR displays (Direct3D 11).\n"
+		L"Includes an A/B split view; Off leaves the output unchanged.");
+
+	AddHint(IDC_BUTTON_FRAMEINTERPOLATION,
+		L"Configures RIFE frame interpolation through the optional NVIDIA TensorRT runtime.\n"
+		L"The normal renderer remains available when the RIFE runtime is not installed.");
 
 	m_bActivated = true;
 
@@ -386,9 +736,8 @@ INT_PTR CVRMainPPage::OnReceiveMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPAR
 			}
 			if (nID == IDC_CHECK5) {
 				m_SetsPP.bVPScaling = IsDlgButtonChecked(IDC_CHECK5) == BST_CHECKED;
+				EnableControls();
 				SetDirty();
-				GetDlgItem(IDC_STATIC7).EnableWindow(m_SetsPP.bVPScaling && m_SetsPP.bUseD3D11 && IsWindows10OrGreater());
-				GetDlgItem(IDC_COMBO8).EnableWindow(m_SetsPP.bVPScaling && m_SetsPP.bUseD3D11 && IsWindows10OrGreater());
 				return (LRESULT)1;
 			}
 			if (nID == IDC_CHECK6) {
@@ -469,8 +818,31 @@ INT_PTR CVRMainPPage::OnReceiveMessage(HWND hwnd, UINT uMsg, WPARAM wParam, LPAR
 				return (LRESULT)1;
 			}
 
+			if (nID == IDC_BUTTON_MAXINE) {
+				if (ShowMaxineSettings()) { SetDirty(); }
+				return (LRESULT)1;
+			}
+
+			if (nID == IDC_BUTTON_FRAMEINTERPOLATION) {
+				if (ShowFrameInterpolationSettings()) { SetDirty(); }
+				return (LRESULT)1;
+			}
+
+			if (nID == IDC_BUTTON_SDR_ENHANCE) {
+				if (ShowSdrEnhanceSettings()) { SetDirty(); }
+				return (LRESULT)1;
+			}
+
+			if (nID == IDC_BUTTON_HOTKEYS) {
+				if (ShowFeatureHotkeySettings()) { SetDirty(); }
+				return (LRESULT)1;
+			}
+
 			if (nID == IDC_BUTTON1) {
-				m_SetsPP.SetDefault();
+				// This button belongs to the main property page. Maxine and RIFE
+				// have dedicated settings dialogs with their own Defaults buttons,
+				// so do not silently reset those hidden configurations here.
+				m_SetsPP.SetMainPageDefault();
 				SetControls();
 				EnableControls();
 				SetDirty();

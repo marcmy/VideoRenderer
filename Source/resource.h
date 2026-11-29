@@ -2,6 +2,8 @@
 // Microsoft Visual C++ generated include file.
 // Used by MpcVideoRenderer.rc
 //
+#include "ForkResource.h"
+
 #define IDD_MAINPROPPAGE                102
 #define IDD_INFOPROPPAGE                103
 #define IDS_MAINPROPPAGE_TITLE          104

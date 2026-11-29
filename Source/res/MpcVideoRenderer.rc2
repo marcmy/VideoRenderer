@@ -102,6 +102,10 @@ IDF_PS_11_INTERP_LANCZOS2_Y     FILE                    "..\\_bin\\shaders\\ps_r
 IDF_PS_11_INTERP_LANCZOS3_X     FILE                    "..\\_bin\\shaders\\ps_resizer_lanczos3_x.cso"
 IDF_PS_11_INTERP_LANCZOS3_Y     FILE                    "..\\_bin\\shaders\\ps_resizer_lanczos3_y.cso"
 IDF_PS_11_INTERP_JINC2          FILE                    "..\\_bin\\shaders\\ps_resize_onepass_jinc2.cso"
+IDF_PS_11_MAXINE_AMOUNT         FILE                    "..\\_bin\\shaders\\ps_maxine_amount.cso"
+IDF_PS_11_MAXINE_MIX            FILE                    "..\\_bin\\shaders\\ps_maxine_mix.cso"
+IDF_PS_11_SDR_ENHANCE           FILE                    "..\\_bin\\shaders\\ps_sdr_enhance.cso"
+IDF_PS_11_RIFE_SHARPEN          FILE                    "..\\_bin\\shaders\\ps_rife_sharpen.cso"
 IDF_PS_11_CONVOL_BOX_X          FILE                    "..\\_bin\\shaders\\ps_downscaler_box_x.cso"
 IDF_PS_11_CONVOL_BOX_Y          FILE                    "..\\_bin\\shaders\\ps_downscaler_box_y.cso"
 IDF_PS_11_CONVOL_BILINEAR_X     FILE                    "..\\_bin\\shaders\\ps_downscaler_bilinear_x.cso"
@@ -130,6 +134,8 @@ VS_VERSION_INFO VERSIONINFO
  FILEFLAGSMASK 0x17L
 #ifdef _DEBUG
  FILEFLAGS 0x1L
+#elif REV_IS_LOCAL
+ FILEFLAGS 0x8L
 #else
  FILEFLAGS 0x0L
 #endif
@@ -153,7 +159,12 @@ BEGIN
             VALUE "OriginalFilename", "MpcVideoRenderer.ax"
 #endif
             VALUE "ProductName", "MPC Video Renderer"
-            VALUE "ProductVersion", VERSION_STR
+            VALUE "ProductVersion", VERSION_DISPLAY
+            VALUE "PrivateBuild", REV_SOURCE_ID
+            VALUE "SourceCommit", REV_COMMIT
+            VALUE "Comments", "Fork source " REV_COMMIT "; upstream source " REV_UPSTREAM_COMMIT
+            VALUE "UpstreamVersion", REV_UPSTREAM_VERSION
+            VALUE "UpstreamCommit", REV_UPSTREAM_COMMIT
         END
     END
     BLOCK "VarFileInfo"

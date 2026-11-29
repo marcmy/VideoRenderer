@@ -19,15 +19,30 @@
 */
 
 #include "stdafx.h"
+
+// The verified D3D input path waits during playback and paused seeks. A/B
+// builds can override playback waiting; paused waits remain mandatory.
+// Direct CUDA input bypasses this D3D ownership transition.
+#ifndef MPCVR_TEST_MAXINE_PLAYBACK_WAIT
+#define MPCVR_TEST_MAXINE_PLAYBACK_WAIT 1
+#endif
+static constexpr bool MaxinePlaybackInputWait = MPCVR_TEST_MAXINE_PLAYBACK_WAIT != 0;
 #include <uuids.h>
 #include <Mferror.h>
 #include <Mfidl.h>
 #include <optional>
 #include <limits>
+#include <algorithm>
+#include <array>
+#include <cmath>
 #include "Helper.h"
 #include "Times.h"
 #include "resource.h"
 #include "VideoRenderer.h"
+#include "MaxineInteropPolicy.h"
+#include "MaxineInputStaging.h"
+#include "MaxineSpatialPolicy.h"
+#include "RifePlaybackPipeline.h"
 #include "Version.h"
 #include "DX11VideoProcessor.h"
 #include <ID3DVideoMemoryConfiguration.h>
@@ -109,6 +124,119 @@ static const ScalingShaderResId s_Downscaling11ResIDs[DOWNSCALE_COUNT] = {
 	{IDF_PS_11_CONVOL_BICUBIC15_X, IDF_PS_11_CONVOL_BICUBIC15_Y, L"Bicubic sharp"},
 	{IDF_PS_11_CONVOL_LANCZOS_X,   IDF_PS_11_CONVOL_LANCZOS_Y,   L"Lanczos"      }
 };
+
+enum class MaxinePass {
+	Upscale,
+	Denoise,
+	Deblur,
+};
+
+static const wchar_t* MaxineQualityToString(const int quality)
+{
+	switch (quality) {
+	case MAXINE_QUALITY_Low:    return L"Low";
+	case MAXINE_QUALITY_Medium: return L"Medium";
+	case MAXINE_QUALITY_High:   return L"High";
+	case MAXINE_QUALITY_Ultra:  return L"Ultra";
+	default:                    return L"Unknown";
+	}
+}
+
+static const wchar_t* MaxineFilterToString(const int quality)
+{
+	return quality == MAXINE_FILTER_Off ? L"Off" : MaxineQualityToString(quality);
+}
+
+static const wchar_t* MaxineOperationToString(const int operation)
+{
+	switch (operation) {
+	case MAXINE_OPERATION_Upscale: return L"Upscale";
+	case MAXINE_OPERATION_Denoise: return L"Denoise only";
+	case MAXINE_OPERATION_Deblur:  return L"Deblur only";
+	default:                       return L"Disabled";
+	}
+}
+
+static int NormalizeMaxineOversample(const int oversample)
+{
+	switch (oversample) {
+	case MAXINE_OVERSAMPLE_4_3X:
+	case MAXINE_OVERSAMPLE_1_5X:
+	case MAXINE_OVERSAMPLE_2X:
+		return oversample;
+	default:
+		return MAXINE_OVERSAMPLE_Off;
+	}
+}
+
+static const wchar_t* MaxineOversampleToString(const int oversample)
+{
+	switch (NormalizeMaxineOversample(oversample)) {
+	case MAXINE_OVERSAMPLE_4_3X: return L"1.33x";
+	case MAXINE_OVERSAMPLE_1_5X: return L"1.5x";
+	case MAXINE_OVERSAMPLE_2X:   return L"2x";
+	default:                     return L"Off";
+	}
+}
+
+static const wchar_t* MaxineModeToString(const int mode)
+{
+	switch (mode) {
+	case 0:  return L"Bicubic";
+	case 1:  return L"Standard Low";
+	case 2:  return L"Standard Medium";
+	case 3:  return L"Standard High";
+	case 4:  return L"Standard Ultra";
+	case 8:  return L"Denoise Low";
+	case 9:  return L"Denoise Medium";
+	case 10: return L"Denoise High";
+	case 11: return L"Denoise Ultra";
+	case 12: return L"Deblur Low";
+	case 13: return L"Deblur Medium";
+	case 14: return L"Deblur High";
+	case 15: return L"Deblur Ultra";
+	case 16: return L"High bitrate Low";
+	case 17: return L"High bitrate Medium";
+	case 18: return L"High bitrate High";
+	case 19: return L"High bitrate Ultra";
+	default: return L"None";
+	}
+}
+
+static std::array<MaxinePass, 3> GetMaxinePassOrder(const int pipeline)
+{
+	switch (pipeline) {
+	case MAXINE_PIPELINE_UpscaleDeblurDenoise:
+		return {MaxinePass::Upscale, MaxinePass::Deblur, MaxinePass::Denoise};
+	case MAXINE_PIPELINE_DenoiseDeblurUpscale:
+		return {MaxinePass::Denoise, MaxinePass::Deblur, MaxinePass::Upscale};
+	case MAXINE_PIPELINE_DeblurDenoiseUpscale:
+		return {MaxinePass::Deblur, MaxinePass::Denoise, MaxinePass::Upscale};
+	case MAXINE_PIPELINE_DenoiseUpscaleDeblur:
+		return {MaxinePass::Denoise, MaxinePass::Upscale, MaxinePass::Deblur};
+	case MAXINE_PIPELINE_DeblurUpscaleDenoise:
+		return {MaxinePass::Deblur, MaxinePass::Upscale, MaxinePass::Denoise};
+	default:
+		return {MaxinePass::Upscale, MaxinePass::Denoise, MaxinePass::Deblur};
+	}
+}
+
+static bool SourceMatchesSuperResLimit(const UINT width, const UINT height, const int limit)
+{
+	auto CheckDimension = [width, height](const UINT maxWidth, const UINT maxHeight) {
+		return width >= height
+			? width <= maxWidth && height <= maxHeight
+			: height <= maxWidth && width <= maxHeight;
+	};
+
+	switch (limit) {
+	case SUPERRES_SD:    return CheckDimension(1024u, 576u);
+	case SUPERRES_720p:  return CheckDimension(1280u, 720u);
+	case SUPERRES_1080p: return CheckDimension(2048u, 1088u);
+	case SUPERRES_1440p: return CheckDimension(2560u, 1440u);
+	default:             return false;
+	}
+}
 
 const UINT dither_size = 32;
 
@@ -390,6 +518,24 @@ CDX11VideoProcessor::CDX11VideoProcessor(CMpcVideoRenderer* pFilter, const Setti
 	m_bDeintDouble         = config.bDeintDouble;
 	m_bVPScaling           = config.bVPScaling;
 	m_iVPSuperRes          = config.iVPSuperRes;
+	m_iMaxineOperation     = config.iMaxineOperation;
+	m_iMaxineSourceMode    = config.iMaxineSourceMode;
+	m_iMaxineQuality       = config.iMaxineQuality;
+	m_iMaxineScale         = config.iMaxineScale;
+	m_iMaxineOversample    = config.iMaxineOversample;
+	m_iMaxineSourceLimit   = config.iMaxineSourceLimit;
+	m_iMaxineDenoise       = config.iMaxineDenoise;
+	m_iMaxineDeblur        = config.iMaxineDeblur;
+	m_iMaxinePipeline      = config.iMaxinePipeline;
+	m_iMaxineGPU           = config.iMaxineGPU;
+	m_iMaxineAutoBitrate   = config.iMaxineAutoBitrate;
+	m_iMaxineStrength     = 100;
+	m_iMaxineAmount       = std::clamp(config.iMaxineAmount, 0, 100);
+	m_iFrameInterpolationMode = config.iFrameInterpolationMode;
+	m_iFrameInterpolationSourceLimit = config.iFrameInterpolationSourceLimit;
+	m_iFrameInterpolationMaxOutput = config.iFrameInterpolationMaxOutput;
+	m_iFrameInterpolationGPU = config.iFrameInterpolationGPU;
+	m_bFrameInterpolationFallback = config.bFrameInterpolationFallback;
 	m_bVPRTXVideoHDR       = config.bVPRTXVideoHDR;
 	m_iChromaScaling       = config.iChromaScaling;
 	m_iUpscaling           = config.iUpscaling;
@@ -416,6 +562,11 @@ CDX11VideoProcessor::CDX11VideoProcessor(CMpcVideoRenderer* pFilter, const Setti
 	m_iSdrPeakFloorNits    = config.iSdrPeakFloorNits;
 	m_bSdrPeakSceneCuts    = config.bSdrPeakSceneCuts;
 	m_iSDRDisplayNits      = config.iSDRDisplayNits;
+	m_iSdrEnhanceMode      = config.iSdrEnhanceMode;
+	m_iSdrEnhanceContrast  = config.iSdrEnhanceContrast;
+	m_iSdrEnhancePivot     = config.iSdrEnhancePivot;
+	m_iSdrEnhanceVibrance  = config.iSdrEnhanceVibrance;
+	m_iSdrEnhanceSkinProtection = config.iSdrEnhanceSkinProtection;
 
 	m_nCurrentAdapter = -1;
 
@@ -489,14 +640,22 @@ void CDX11VideoProcessor::FillDisplayParams()
 	m_bHdrPassthroughSupport = false;
 	m_bHdrDisplayModeEnabled = false;
 	m_DisplayBitsPerChannel = 8;
+	m_DisplaySize = CSize(0, 0);
 
 	m_bACMEnabled = false;
 
 	MONITORINFOEXW mi = { sizeof(mi) };
-	GetMonitorInfoW(MonitorFromWindow(m_hWnd, MONITOR_DEFAULTTOPRIMARY), reinterpret_cast<LPMONITORINFO>(&mi));
+	if (GetMonitorInfoW(MonitorFromWindow(m_hWnd, MONITOR_DEFAULTTOPRIMARY), reinterpret_cast<LPMONITORINFO>(&mi))) {
+		m_DisplaySize = CSize(
+			std::max<LONG>(0, mi.rcMonitor.right - mi.rcMonitor.left),
+			std::max<LONG>(0, mi.rcMonitor.bottom - mi.rcMonitor.top));
+	}
 	DisplayConfig_t displayConfig = {};
 
 	if (GetDisplayConfig(mi.szDevice, displayConfig)) {
+		if (displayConfig.width && displayConfig.height) {
+			m_DisplaySize = CSize(displayConfig.width, displayConfig.height);
+		}
 		m_bHdrDisplayModeEnabled = displayConfig.HDREnabled();
 		m_bHdrPassthroughSupport = displayConfig.HDRSupported() && m_bHdrDisplayModeEnabled;
 		m_DisplayBitsPerChannel = displayConfig.bitsPerChannel;
@@ -679,15 +838,49 @@ void CDX11VideoProcessor::ReleaseVP()
 		m_pDeviceContext->ClearState();
 	}
 
+	ResetFrameInterpolation();
+	m_MaxineVSR.Reset();
+	m_MaxineDenoise.Reset();
+	m_MaxineDeblur.Reset();
+	m_bMaxineVSRUsed = false;
+	m_MaxineVSRInputSize = CSize(0, 0);
+	m_MaxineVSRSize = CSize(0, 0);
+	m_iMaxineResolvedMode = -1;
+	m_strMaxinePipeline.clear();
+	m_strMaxineRuntimeInfo.clear();
+	m_TexMaxineInput.Release();
+	m_TexMaxineVSR.Release();
+	m_TexMaxineDenoise.Release();
+	m_TexMaxineDeblur.Release();
+	m_MaxineAmountSource.Release();
+	m_TexMaxineAmountEnhanced.Release();
+	m_TexMaxineAmountBaseline.Release();
+	m_TexMaxineAmountVPBaseline.Release();
+	m_MaxineAmountExpectedTexture = nullptr;
+	m_bMaxineAmountPending = false;
+	m_bMaxineAmountBaselineOriented = false;
+	m_pPSMaxineAmount.Release();
+	m_pPSMaxineMix.Release();
+	m_pMaxineAmountConstants.Release();
+	m_TexFrameInterpolationInput.Release();
 	m_TexSrcVideo.Release();
 	m_TexConvertOutput.Release();
+	m_TexRifeConvertOutput.Release();
 	m_TexResize.Release();
 	m_TexsPostScale.Release();
+	m_TexsRifePostScale.Release();
+	m_TexRifeSharpenInput.Release();
 
 	m_PSConvColorData.Release();
 	m_pDoviCurvesConstantBuffer.Release();
 
 	m_D3D11VP.ReleaseVideoProcessor();
+	m_RifeVsrConvertVP.ReleaseVideoProcessor();
+	m_RifeUpscaleVP.ReleaseVideoProcessor();
+	m_TexRifeVsrNV12.Release();
+	m_TexRifeUpscaleOutput.Release();
+	m_bRifeUpscaleAttempted = m_bRifeUpscaleUsed = false;
+	m_strRifeUpscaleStatus.clear();
 	m_strCorrection = nullptr;
 
 	m_srcParams      = {};
@@ -701,8 +894,14 @@ void CDX11VideoProcessor::ReleaseDevice()
 {
 	DLog(L"CDX11VideoProcessor::ReleaseDevice()");
 
+	{
+		std::lock_guard lock(m_RifeCopyFenceMutex);
+		m_RifeCopyFence.reset();
+	}
 	ReleaseVP();
 	m_D3D11VP.ReleaseVideoDevice();
+	m_RifeVsrConvertVP.ReleaseVideoDevice();
+	m_RifeUpscaleVP.ReleaseVideoDevice();
 
 	m_StatsBackground.InvalidateDeviceObjects();
 	m_Font3D.InvalidateDeviceObjects();
@@ -725,6 +924,11 @@ void CDX11VideoProcessor::ReleaseDevice()
 	m_pPSConvertColorDeint.Release();
 
 	m_pPSHDR10ToneMapping.Release();
+	m_pPSSdrEnhance.Release();
+	m_pSdrEnhanceConstants.Release();
+	m_pPSRifeSharpen.Release();
+	m_pRifeSharpenBounds.Release();
+	m_SdrEnhanceTimer.Release();
 
 	m_pShaderUpscaleX.Release();
 	m_pShaderUpscaleY.Release();
@@ -786,12 +990,19 @@ void CDX11VideoProcessor::ReleaseDevice()
 
 void CDX11VideoProcessor::ReleaseSwapChain()
 {
+	m_TexRifeSharpenInput.Release();
 	if (m_pDXGISwapChain1) {
 		m_pDXGISwapChain1->SetFullscreenState(FALSE, nullptr);
 	}
 	m_pDXGIOutput.Release();
 	m_pDXGISwapChain4.Release();
+	m_pDXGISwapChainMedia.Release();
 	m_pDXGISwapChain1.Release();
+	m_DxgiPresentCallTiming.Clear();
+	m_DxgiPresentationMode.store(-1, std::memory_order_relaxed);
+	m_DxgiMediaStatsHr.store(E_PENDING, std::memory_order_relaxed);
+	m_DxgiPresentationModeChanges.store(0, std::memory_order_relaxed);
+	m_DxgiMediaStatsPollCountdown = 0;
 
 	m_MaxDisplayLuminance = 0;
 }
@@ -803,6 +1014,9 @@ UINT CDX11VideoProcessor::GetPostScaleSteps()
 		nSteps++;
 	}
 	if (m_pPSHDR10ToneMapping) {
+		nSteps++;
+	}
+	if (SdrEnhanceActive()) {
 		nSteps++;
 	}
 	if (m_pPSHalfOUtoInterlace) {
@@ -1077,7 +1291,7 @@ HRESULT CDX11VideoProcessor::MeasureHdrPeak(const Tex2D_t& tex, const CRect& rec
 	}
 
 	float frameTime = m_rtAvgTimePerFrame > 0 ? static_cast<float>(m_rtAvgTimePerFrame) / 10000000.0f : 1.0f / 24.0f;
-	if (m_bDeintDouble && m_bInterlaced && m_D3D11VP.IsReady()) {
+	if (m_bDoubleFrames) {
 		frameTime *= 0.5f; // two Render() calls per source frame
 	}
 	frameTime = std::clamp(frameTime, 1.0f / 120.0f, 0.1f);
@@ -1468,6 +1682,49 @@ void CDX11VideoProcessor::UpdateScalingStrings()
 		: s_Upscaling11ResIDs[m_iUpscaling].description;
 }
 
+void CDX11VideoProcessor::ShowToggleMessage(const std::wstring& message, UINT durationMs)
+{
+	std::lock_guard lock(m_ToggleMessageLock);
+	m_ToggleMessage = message;
+	m_ToggleMessageUntil = GetPreciseTick() + GetPreciseTicksPerSecondI() * durationMs / 1000;
+}
+
+HRESULT CDX11VideoProcessor::DrawToggleMessage(ID3D11Texture2D* pRenderTarget)
+{
+	std::wstring message;
+	{
+		std::lock_guard lock(m_ToggleMessageLock);
+		if (m_ToggleMessage.empty()) {
+			return S_OK;
+		}
+		if (GetPreciseTick() >= m_ToggleMessageUntil) {
+			m_ToggleMessage.clear();
+			return S_OK;
+		}
+		message = m_ToggleMessage;
+	}
+
+	SIZE textSize = {};
+	if (FAILED(m_Font3D.GetTextExtent(message.c_str(), &textSize)) || !textSize.cx) {
+		return S_OK;
+	}
+	ID3D11RenderTargetView* pRenderTargetView = nullptr;
+	HRESULT hr = m_pDevice->CreateRenderTargetView(pRenderTarget, nullptr, &pRenderTargetView);
+	if (S_OK == hr) {
+		// Top centre, clear of the statistics panel in the top-left corner.
+		const SIZE rtSize = m_windowRect.Size();
+		const int padX = textSize.cy / 2, padY = textSize.cy / 4;
+		const int x = std::max<int>(padX, (rtSize.cx - textSize.cx) / 2);
+		const int y = m_StatsTextPoint.y + padY;
+		m_Rect3D.Set({ x - padX, y - padY, x + textSize.cx + padX, y + textSize.cy + padY }, rtSize, D3DCOLOR_ARGB(160, 0, 0, 0));
+		m_Rect3D.Draw(pRenderTargetView, rtSize);
+		hr = m_Font3D.Draw2DText(pRenderTargetView, rtSize, static_cast<float>(x), static_cast<float>(y),
+			D3DCOLOR_XRGB(255, 255, 255), message.c_str());
+		pRenderTargetView->Release();
+	}
+	return hr;
+}
+
 void CDX11VideoProcessor::CalcStatsParams()
 {
 	if (m_pDeviceContext && !m_windowRect.IsRectEmpty()) {
@@ -1779,7 +2036,7 @@ HRESULT CDX11VideoProcessor::InitSwapChain(bool bWindowChanged)
 		if ((m_iSwapEffect == SWAPEFFECT_Flip && IsWindows8OrGreater()) || bHdrOutput) {
 			desc1.BufferCount = bHdrOutput ? 6 : 2;
 			desc1.Scaling = DXGI_SCALING_NONE;
-			desc1.SwapEffect = IsWindows10OrGreater() ? DXGI_SWAP_EFFECT_FLIP_DISCARD : DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+			desc1.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
 		} else { // SWAPEFFECT_Discard or Windows 7
 			desc1.BufferCount = 1;
 			desc1.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
@@ -1808,7 +2065,7 @@ HRESULT CDX11VideoProcessor::InitSwapChain(bool bWindowChanged)
 		if ((m_iSwapEffect == SWAPEFFECT_Flip && IsWindows8OrGreater()) || bHdrOutput) {
 			desc1.BufferCount = bHdrOutput ? 6 : 2;
 			desc1.Scaling = DXGI_SCALING_NONE;
-			desc1.SwapEffect = IsWindows10OrGreater() ? DXGI_SWAP_EFFECT_FLIP_DISCARD : DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
+			desc1.SwapEffect = DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL;
 		} else { // SWAPEFFECT_Discard or Windows 7
 			desc1.BufferCount = 1;
 			desc1.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
@@ -1827,6 +2084,8 @@ HRESULT CDX11VideoProcessor::InitSwapChain(bool bWindowChanged)
 
 	if (m_pDXGISwapChain1) {
 		m_UsedSwapEffect = desc1.SwapEffect;
+		const HRESULT mediaHr = m_pDXGISwapChain1->QueryInterface(IID_PPV_ARGS(&m_pDXGISwapChainMedia));
+		m_DxgiMediaStatsHr.store(mediaHr, std::memory_order_relaxed);
 
 		HRESULT hr2 = m_pDXGISwapChain1->GetContainingOutput(&m_pDXGIOutput);
 
@@ -2073,6 +2332,7 @@ BOOL CDX11VideoProcessor::InitMediaType(const CMediaType* pmt)
 		}
 		m_bInterlaced = (vih2->dwInterlaceFlags & AMINTERLACE_IsInterlaced);
 		m_rtAvgTimePerFrame = vih2->AvgTimePerFrame;
+		m_dwSourceBitRate = vih2->dwBitRate;
 	}
 	else if (pmt->formattype == FORMAT_VideoInfo) {
 		const VIDEOINFOHEADER* vih = (VIDEOINFOHEADER*)pmt->pbFormat;
@@ -2082,6 +2342,7 @@ BOOL CDX11VideoProcessor::InitMediaType(const CMediaType* pmt)
 		m_srcAspectRatioY = 0;
 		m_bInterlaced = 0;
 		m_rtAvgTimePerFrame = vih->AvgTimePerFrame;
+		m_dwSourceBitRate = vih->dwBitRate;
 	}
 	else {
 		return FALSE;
@@ -2279,6 +2540,7 @@ BOOL CDX11VideoProcessor::InitMediaType(const CMediaType* pmt)
 
 	if (SUCCEEDED(hr)) {
 		UpdateBitmapShader();
+		UpdateSdrEnhanceShader();
 		UpdateTexures();
 		UpdatePostScaleTexures();
 		UpdateStatsStatic();
@@ -2321,8 +2583,10 @@ HRESULT CDX11VideoProcessor::InitializeD3D11VP(const FmtConvParams_t& params, co
 	auto rtxHDR = m_bVPRTXVideoHDR && m_bHdrPassthroughSupport && (m_bHdrPassthrough || m_bHdrLocalToneMapping) && m_iTexFormat != TEXFMT_8INT && !SourceIsHDR();
 	m_bVPUseRTXVideoHDR = (m_D3D11VP.SetRTXVideoHDR(rtxHDR) == S_OK);
 
+	// Keep RTX VSR configured, but suppress it while Maxine is selected.
 	int superRes = SUPERRES_Disable;
-	if (m_bVPScaling && !(m_bACMEnabled && !m_bVPUseRTXVideoHDR && params.CDepth == 8 && m_InternalTexFmt != DXGI_FORMAT_B8G8R8A8_UNORM)) {
+	if (m_bVPScaling && m_iMaxineOperation == MAXINE_OPERATION_Disabled
+		&& !(m_bACMEnabled && !m_bVPUseRTXVideoHDR && params.CDepth == 8 && m_InternalTexFmt != DXGI_FORMAT_B8G8R8A8_UNORM)) {
 		superRes = m_iVPSuperRes;
 	}
 
@@ -2477,6 +2741,428 @@ BOOL CDX11VideoProcessor::GetAlignmentSize(const CMediaType& mt, SIZE& Size)
 	return FALSE;
 }
 
+bool CDX11VideoProcessor::IsFrameInterpolationEligible(const REFERENCE_TIME frameDuration)
+{
+#ifdef _WIN64
+	if (m_iFrameInterpolationMode != FRUC_MODE_Double) {
+		m_strFrameInterpolationStatus = L"Disabled";
+		return false;
+	}
+	if (m_VendorId != PCIV_NVIDIA) {
+		m_strFrameInterpolationStatus = L"Requires an NVIDIA GPU";
+		return false;
+	}
+	if (m_iFrameInterpolationGPU != FRUC_GPU_Auto
+			&& static_cast<UINT>(m_iFrameInterpolationGPU) != m_nCurrentAdapter) {
+		m_strFrameInterpolationStatus = L"The selected GPU is not the renderer adapter";
+		return false;
+	}
+	if (m_bInterlaced) {
+		m_strFrameInterpolationStatus = L"Interlaced input is not supported";
+		return false;
+	}
+	if (SourceIsHDR()) {
+		m_strFrameInterpolationStatus = L"HDR input is not supported yet";
+		return false;
+	}
+	if (frameDuration <= 0) {
+		m_strFrameInterpolationStatus = L"The source frame duration is unavailable";
+		return false;
+	}
+
+	auto Fits = [this](const UINT maxWidth, const UINT maxHeight) {
+		return m_srcRectWidth >= m_srcRectHeight
+			? m_srcRectWidth <= maxWidth && m_srcRectHeight <= maxHeight
+			: m_srcRectHeight <= maxWidth && m_srcRectWidth <= maxHeight;
+	};
+	bool sourceAllowed = false;
+	switch (m_iFrameInterpolationSourceLimit) {
+	case FRUC_SOURCE_LIMIT_720p:  sourceAllowed = Fits(1280, 720); break;
+	case FRUC_SOURCE_LIMIT_1080p: sourceAllowed = Fits(1920, 1080); break;
+	case FRUC_SOURCE_LIMIT_1440p: sourceAllowed = Fits(2560, 1440); break;
+	case FRUC_SOURCE_LIMIT_2160p: sourceAllowed = Fits(3840, 2160); break;
+	}
+	if (!sourceAllowed) {
+		m_strFrameInterpolationStatus = L"Source exceeds the configured resolution limit";
+		return false;
+	}
+
+	const double outputRate = 2.0 * static_cast<double>(UNITS) / static_cast<double>(frameDuration);
+	if (outputRate > static_cast<double>(m_iFrameInterpolationMaxOutput) + 0.01) {
+		m_strFrameInterpolationStatus = std::format(L"Doubled rate {:.2f} fps exceeds the {} fps limit",
+			outputRate, m_iFrameInterpolationMaxOutput);
+		return false;
+	}
+	if (m_windowRect.Width() <= 0 || m_windowRect.Height() <= 0) {
+		m_strFrameInterpolationStatus = L"Waiting for a valid output size";
+		return false;
+	}
+	return true;
+#else
+	UNREFERENCED_PARAMETER(frameDuration);
+	m_strFrameInterpolationStatus = L"Requires a 64-bit build";
+	return false;
+#endif
+}
+
+void CDX11VideoProcessor::ResetFrameInterpolation()
+{
+	m_FrameInterpolationGeneration.fetch_add(1);
+	m_RifePreparedMaxineKey.Clear();
+	m_TexRifePreparedMaxine.Release();
+	m_FrameInterpolation.Reset();
+	m_bFrameInterpolationPrepared = false;
+	m_bFrameInterpolationOutputReady = false;
+	m_bFrameInterpolationRepeated = false;
+	m_rtFrameInterpolationPrepared = INVALID_TIME;
+	m_rtFrameInterpolationMidpoint = INVALID_TIME;
+	m_rtFrameInterpolationLastInput = INVALID_TIME;
+	m_pFrameInterpolationTexture = nullptr;
+	m_pFrameInterpolationView = nullptr;
+	m_TexFrameInterpolationInput.Release();
+	for (auto& surface : m_FrameInterpolationPresentationSurfaces) {
+		if (!surface.inUse && !surface.retirePending) {
+			surface.texture.Release();
+			surface.retireQuery.Release();
+		}
+	}
+	m_strFrameInterpolationStatus = m_iFrameInterpolationMode == FRUC_MODE_Disabled
+		? L"Disabled" : L"Waiting for frames";
+}
+
+const wchar_t* CDX11VideoProcessor::RifeD3DFailureStageName(const UINT stage) const
+{
+	switch (stage) {
+	case RIFE_D3D_FAILURE_PREPARE_COPY_SAMPLE: return L"prepare/copy-sample";
+	case RIFE_D3D_FAILURE_PREPARE_CREATE_RTV: return L"prepare/create-rtv";
+	case RIFE_D3D_FAILURE_PREPARE_PROCESS: return L"prepare/process";
+	case RIFE_D3D_FAILURE_PRESENT_CREATE_TEXTURE: return L"present/create-texture";
+	case RIFE_D3D_FAILURE_PRESENT_CREATE_QUERY: return L"present/create-query";
+	case RIFE_D3D_FAILURE_PRESENT_RETIRE_QUERY: return L"present/retire-query";
+	case RIFE_D3D_FAILURE_RENDER_GET_BUFFER: return L"render/get-buffer";
+	case RIFE_D3D_FAILURE_RENDER_CREATE_RTV: return L"render/create-rtv";
+	case RIFE_D3D_FAILURE_RENDER_PROCESS: return L"render/process";
+	case RIFE_D3D_FAILURE_RENDER_PRESENT: return L"render/present";
+	case RIFE_D3D_FAILURE_RENDER_SOURCE: return L"render/source";
+	default: return L"unknown";
+	}
+}
+
+void CDX11VideoProcessor::RecordRifeD3DFailure(const UINT stage, const HRESULT hr)
+{
+	if (SUCCEEDED(hr) || stage == RIFE_D3D_FAILURE_NONE) {
+		return;
+	}
+
+	UINT expected = RIFE_D3D_FAILURE_NONE;
+	if (!m_RifeD3DFailureStage.compare_exchange_strong(
+			expected, UINT_MAX, std::memory_order_acq_rel, std::memory_order_acquire)) {
+		return;
+	}
+
+	const HRESULT removedReason = m_pDevice ? m_pDevice->GetDeviceRemovedReason() : E_POINTER;
+	m_RifeD3DFailureHr.store(hr, std::memory_order_relaxed);
+	m_RifeDeviceRemovedReason.store(removedReason, std::memory_order_relaxed);
+	m_RifeD3DFailureStage.store(stage, std::memory_order_release);
+	DLog(L"RIFE D3D11 failure at {}: error {}, device removed reason {}",
+		RifeD3DFailureStageName(stage), HR2Str(hr), HR2Str(removedReason));
+}
+
+bool CDX11VideoProcessor::PrepareFrameInterpolation(IMediaSample* pSample, REFERENCE_TIME& sourceTime,
+	REFERENCE_TIME& requestedMidpoint, UINT& sourceSurface)
+{
+	sourceTime = INVALID_TIME;
+	requestedMidpoint = INVALID_TIME;
+	sourceSurface = UINT_MAX;
+#ifdef _WIN64
+	if (!pSample) {
+		return false;
+	}
+
+	REFERENCE_TIME rtStart = 0, rtEnd = 0;
+	if (FAILED(pSample->GetTime(&rtStart, &rtEnd))) {
+		rtStart = m_pFilter->m_FrameStats.GeTimestamp();
+	}
+	sourceTime = rtStart;
+	const REFERENCE_TIME frameDuration = m_pFilter->m_FrameStats.GetAverageFrameDuration();
+
+	// All D3D11 immediate-context work stays serialized with presentation.
+	// NvOFFRUC itself is submitted separately after the source frame has been
+	// queued, so the presenter can display that source while CUDA is working.
+	CAutoLock cRendererLock(&m_pFilter->m_RendererLock);
+
+	if (!m_pDevice || !m_pDeviceContext || !m_pDXGISwapChain1) {
+		return false;
+	}
+	if (!IsFrameInterpolationEligible(frameDuration)) {
+		if (m_bFrameInterpolationPrepared || m_rtFrameInterpolationLastInput != INVALID_TIME) {
+			ResetFrameInterpolation();
+		}
+		return false;
+	}
+
+	if (m_rtFrameInterpolationLastInput != INVALID_TIME
+			&& (rtStart <= m_rtFrameInterpolationLastInput
+				|| rtStart - m_rtFrameInterpolationLastInput > frameDuration * 4)) {
+		ResetFrameInterpolation();
+	}
+
+	const UINT outputWidth = static_cast<UINT>(m_windowRect.Width());
+	const UINT outputHeight = static_cast<UINT>(m_windowRect.Height());
+	if (!m_FrameInterpolation.Initialize(m_pDevice, outputWidth, outputHeight)) {
+		m_strFrameInterpolationStatus = m_FrameInterpolation.GetStatus();
+		return false;
+	}
+
+	m_rtStart = rtStart;
+	HRESULT hr = CopySample(pSample);
+	if (FAILED(hr)) {
+		m_strFrameInterpolationStatus = L"Could not prepare the source frame";
+		return false;
+	}
+
+	// Render the complete source pipeline, including Maxine, into a normal
+	// D3D11 texture before acquiring NvOFFRUC's shared keyed-mutex input.
+	// Holding the FRUC input transaction open while Maxine maps/unmaps its own
+	// D3D11 resources can force the two independent CUDA interop stacks into
+	// pathological device-wide serialization (observed as roughly 1 fps).
+	hr = m_TexFrameInterpolationInput.CheckCreate(m_pDevice,
+		DXGI_FORMAT_R8G8B8A8_UNORM, outputWidth, outputHeight,
+		Tex2D_DefaultShaderRTarget);
+	if (SUCCEEDED(hr)) {
+		CComPtr<ID3D11RenderTargetView> stagingRenderTargetView;
+		hr = m_pDevice->CreateRenderTargetView(
+			m_TexFrameInterpolationInput.pTexture, nullptr, &stagingRenderTargetView);
+		if (SUCCEEDED(hr)) {
+			const FLOAT clearColor[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+			m_pDeviceContext->ClearRenderTargetView(stagingRenderTargetView, clearColor);
+			hr = Process(m_TexFrameInterpolationInput.pTexture,
+				m_srcRect, m_videoRect, false);
+		}
+	}
+	if (FAILED(hr)) {
+		m_strFrameInterpolationStatus = L"Could not render the processed frame for interpolation";
+		return false;
+	}
+
+	UINT freeSurface = UINT_MAX;
+	for (UINT i = 0; i < FrameInterpolationSurfaceCount; ++i) {
+		if (!m_FrameInterpolationPresentationSurfaces[i].inUse) {
+			freeSurface = i;
+			break;
+		}
+	}
+	if (freeSurface == UINT_MAX) {
+		m_strFrameInterpolationStatus = L"Frame-interpolation presentation queue is full";
+		return false;
+	}
+
+	auto& surface = m_FrameInterpolationPresentationSurfaces[freeSurface];
+	HRESULT copyHr = surface.texture.CheckCreate(m_pDevice,
+		m_TexFrameInterpolationInput.desc.Format,
+		m_TexFrameInterpolationInput.desc.Width,
+		m_TexFrameInterpolationInput.desc.Height, Tex2D_DefaultShader);
+	if (FAILED(copyHr)) {
+		m_strFrameInterpolationStatus = L"Could not preserve the source frame for asynchronous presentation";
+		return false;
+	}
+
+	ID3D11Texture2D* inputTexture = nullptr;
+	if (!m_FrameInterpolation.BeginInputFrame(&inputTexture)) {
+		m_strFrameInterpolationStatus = m_FrameInterpolation.GetStatus();
+		return false;
+	}
+
+	// Keep the keyed-mutex transaction as short as possible: only the two
+	// device-local copies and a flush needed to publish the source to FRUC and
+	// the asynchronous presenter. Maxine has already completely finished.
+	m_pDeviceContext->CopyResource(inputTexture, m_TexFrameInterpolationInput.pTexture);
+	m_pDeviceContext->CopyResource(surface.texture.pTexture,
+		m_TexFrameInterpolationInput.pTexture);
+	m_pDeviceContext->Flush();
+	surface.inUse = true;
+	sourceSurface = freeSurface;
+
+	requestedMidpoint = m_rtFrameInterpolationLastInput == INVALID_TIME
+		? rtStart - frameDuration / 2
+		: m_rtFrameInterpolationLastInput + (rtStart - m_rtFrameInterpolationLastInput) / 2;
+	m_FrameInterpolationPendingGeneration = m_FrameInterpolationGeneration.load();
+	return true;
+#else
+	UNREFERENCED_PARAMETER(pSample);
+	return false;
+#endif
+}
+
+void CDX11VideoProcessor::CancelFrameInterpolationSubmission()
+{
+	// CRendererInputPin::BeginFlush holds m_RendererLock while the base
+	// renderer waits for Receive() to return. Invalidate any in-flight FRUC
+	// submission without touching the synchronous NVIDIA API. The receive
+	// thread will discard the result before entering its final locked phase.
+	m_FrameInterpolationGeneration.fetch_add(1, std::memory_order_acq_rel);
+}
+
+bool CDX11VideoProcessor::SubmitFrameInterpolation(const REFERENCE_TIME sourceTime,
+	const REFERENCE_TIME requestedMidpoint, REFERENCE_TIME& midpointTime)
+{
+	midpointTime = INVALID_TIME;
+#ifdef _WIN64
+	const uint64_t submissionGeneration = m_FrameInterpolationPendingGeneration;
+	bool outputReady = false;
+	bool repeated = false;
+	if (!m_FrameInterpolation.SubmitInputFrame(
+			static_cast<double>(sourceTime) / static_cast<double>(UNITS),
+			static_cast<double>(requestedMidpoint) / static_cast<double>(UNITS),
+			outputReady, repeated)) {
+		return false;
+	}
+
+	// Do not acquire DirectShow's renderer lock while m_bInReceive is true.
+	// BeginFlush owns that lock while it waits for Receive() to finish, so even
+	// a generation check immediately before locking still has a check/lock race.
+	if (submissionGeneration != m_FrameInterpolationGeneration.load(std::memory_order_acquire)) {
+		return false;
+	}
+
+	m_bFrameInterpolationPrepared = false;
+	m_bFrameInterpolationOutputReady = outputReady && (!repeated || m_bFrameInterpolationFallback);
+	m_bFrameInterpolationRepeated = repeated;
+	m_rtFrameInterpolationPrepared = INVALID_TIME;
+	m_rtFrameInterpolationMidpoint = requestedMidpoint;
+	m_rtFrameInterpolationLastInput = sourceTime;
+
+	// Catch a flush that began while the result fields were being published.
+	// Reset/teardown cannot proceed until Receive clears m_bInReceive, and the
+	// final renderer-locked phase validates this generation again before use.
+	if (submissionGeneration != m_FrameInterpolationGeneration.load(std::memory_order_acquire)) {
+		m_bFrameInterpolationOutputReady = false;
+		m_rtFrameInterpolationMidpoint = INVALID_TIME;
+		return false;
+	}
+
+	if (m_bFrameInterpolationOutputReady) {
+		midpointTime = requestedMidpoint;
+	}
+	return true;
+#else
+	UNREFERENCED_PARAMETER(sourceTime);
+	UNREFERENCED_PARAMETER(requestedMidpoint);
+	return false;
+#endif
+}
+
+HRESULT CDX11VideoProcessor::RenderPreparedFrame(const bool interpolated, const REFERENCE_TIME frameStartTime)
+{
+#ifdef _WIN64
+	ID3D11Texture2D* texture = nullptr;
+	ID3D11ShaderResourceView* view = nullptr;
+	const bool acquired = interpolated
+		? m_FrameInterpolation.AcquireInterpolatedFrame(&texture, &view)
+		: m_FrameInterpolation.AcquireCurrentFrame(&texture, &view);
+	if (!acquired) {
+		m_strFrameInterpolationStatus = m_FrameInterpolation.GetStatus();
+		return E_FAIL;
+	}
+
+	m_pFrameInterpolationTexture = texture;
+	m_pFrameInterpolationView = view;
+	m_rtStart = frameStartTime;
+	const HRESULT hr = Render(interpolated ? 0 : 1, frameStartTime);
+	m_pFrameInterpolationTexture = nullptr;
+	m_pFrameInterpolationView = nullptr;
+	if (interpolated) {
+		m_FrameInterpolation.ReleaseInterpolatedFrame();
+	}
+	else {
+		m_FrameInterpolation.ReleaseCurrentFrame();
+	}
+	return hr;
+#else
+	UNREFERENCED_PARAMETER(interpolated);
+	UNREFERENCED_PARAMETER(frameStartTime);
+	return E_NOTIMPL;
+#endif
+}
+
+HRESULT CDX11VideoProcessor::RenderFrameInterpolation(const REFERENCE_TIME frameStartTime)
+{
+	// A seek may invalidate the result after NvOFFRUC returns but before the
+	// receive thread enters its final renderer-locked phase. Never render that
+	// stale midpoint into the new segment.
+	if (m_FrameInterpolationPendingGeneration != m_FrameInterpolationGeneration.load(std::memory_order_acquire)
+			|| !m_bFrameInterpolationOutputReady
+			|| frameStartTime != m_rtFrameInterpolationMidpoint) {
+		m_bFrameInterpolationOutputReady = false;
+		return S_FALSE;
+	}
+
+	m_strFrameInterpolationStatus = std::format(L"{}; pipelined source presentation",
+		m_FrameInterpolation.GetStatus());
+	const HRESULT hr = RenderPreparedFrame(true, frameStartTime);
+	if (SUCCEEDED(hr)) {
+		m_pFilter->m_DrawStats.Add(GetPreciseTick());
+	}
+	m_bFrameInterpolationOutputReady = false;
+	return hr;
+}
+
+
+HRESULT CDX11VideoProcessor::RenderFrameInterpolationSource(UINT sourceSurface, const REFERENCE_TIME frameStartTime)
+{
+#ifdef _WIN64
+	if (sourceSurface >= FrameInterpolationSurfaceCount) {
+		return E_INVALIDARG;
+	}
+	auto& surface = m_FrameInterpolationPresentationSurfaces[sourceSurface];
+	if (!surface.inUse || !surface.texture.pTexture || !surface.texture.pShaderResource) {
+		return S_FALSE;
+	}
+
+	m_pFrameInterpolationTexture = surface.texture.pTexture;
+	m_pFrameInterpolationView = surface.texture.pShaderResource;
+	m_RifeRenderingSurface = sourceSurface;
+	m_rtStart = frameStartTime;
+	const HRESULT hr = Render(1, frameStartTime);
+	if (surface.retireQuery) {
+		m_pDeviceContext->End(surface.retireQuery);
+		surface.retirePending = true;
+		surface.retireStartTick = GetPreciseTick();
+	}
+	m_pFrameInterpolationTexture = nullptr;
+	m_pFrameInterpolationView = nullptr;
+	m_RifeRenderingSurface = UINT_MAX;
+	m_RifePreparedMaxineKey.Clear();
+	if (FAILED(hr)) {
+		RecordRifeD3DFailure(RIFE_D3D_FAILURE_RENDER_SOURCE, hr);
+	}
+	if (SUCCEEDED(hr)) {
+		m_pFilter->m_DrawStats.Add(GetPreciseTick());
+	}
+	return hr;
+#else
+	UNREFERENCED_PARAMETER(sourceSurface);
+	UNREFERENCED_PARAMETER(frameStartTime);
+	return E_NOTIMPL;
+#endif
+}
+
+void CDX11VideoProcessor::ReleaseFrameInterpolationSource(UINT sourceSurface)
+{
+#ifdef _WIN64
+	if (sourceSurface < FrameInterpolationSurfaceCount) {
+		if (m_RifePreparedMaxineKey.surface == sourceSurface) {
+			m_RifePreparedMaxineKey.Clear();
+		}
+		m_FrameInterpolationPresentationSurfaces[sourceSurface].cudaOutput.reset();
+		m_FrameInterpolationPresentationSurfaces[sourceSurface].rifeContentSize = CSize(0, 0);
+		m_FrameInterpolationPresentationSurfaces[sourceSurface].inUse = false;
+	}
+#else
+	UNREFERENCED_PARAMETER(sourceSurface);
+#endif
+}
+
 HRESULT CDX11VideoProcessor::ProcessSample(IMediaSample* pSample)
 {
 	REFERENCE_TIME rtStart, rtEnd;
@@ -2489,14 +3175,25 @@ HRESULT CDX11VideoProcessor::ProcessSample(IMediaSample* pSample)
 	m_rtStart = rtStart;
 	CRefTime rtClock(rtStart);
 
-	HRESULT hr = CopySample(pSample);
-	if (FAILED(hr)) {
-		m_RenderStats.failed++;
-		return hr;
+	HRESULT hr = S_OK;
+	if (m_bFrameInterpolationPrepared && rtStart == m_rtFrameInterpolationPrepared) {
+		hr = RenderPreparedFrame(false, rtStart);
+		m_bFrameInterpolationPrepared = false;
+		m_rtFrameInterpolationPrepared = INVALID_TIME;
 	}
+	else {
+		if (m_bFrameInterpolationPrepared) {
+			ResetFrameInterpolation();
+		}
+		hr = CopySample(pSample);
+		if (FAILED(hr)) {
+			m_RenderStats.failed++;
+			return hr;
+		}
 
-	// always Render(1) a frame after CopySample()
-	hr = Render(1, rtStart);
+		// always Render(1) a frame after CopySample()
+		hr = Render(1, rtStart);
+	}
 	m_pFilter->m_DrawStats.Add(GetPreciseTick());
 	if (m_pFilter->m_filterState == State_Running) {
 		m_pFilter->StreamTime(rtClock);
@@ -2957,22 +3654,30 @@ HRESULT CDX11VideoProcessor::Render(int field, const REFERENCE_TIME frameStartTi
 		m_FieldDrawn = field;
 	}
 
+	const bool rifePresentation = m_pFrameInterpolationTexture != nullptr
+		&& m_pFilter->m_Sets.iRifeMode != RIFE_MODE_Disabled;
 	CComPtr<ID3D11Texture2D> pBackBuffer;
 	HRESULT hr = m_pDXGISwapChain1->GetBuffer(0, IID_PPV_ARGS(&pBackBuffer));
 	if (FAILED(hr)) {
+		if (rifePresentation) {
+			RecordRifeD3DFailure(RIFE_D3D_FAILURE_RENDER_GET_BUFFER, hr);
+		}
 		DLog(L"CDX11VideoProcessor::Render() : GetBuffer() failed with error {}", HR2Str(hr));
 		return hr;
 	}
 
 	uint64_t tick1 = GetPreciseTick();
-
 	if (!m_windowRect.IsRectEmpty()) {
 		// fill the BackBuffer with black
-		ID3D11RenderTargetView* pRenderTargetView;
-		if (S_OK == m_pDevice->CreateRenderTargetView(pBackBuffer, nullptr, &pRenderTargetView)) {
+		ID3D11RenderTargetView* pRenderTargetView = nullptr;
+		const HRESULT rtvHr = m_pDevice->CreateRenderTargetView(pBackBuffer, nullptr, &pRenderTargetView);
+		if (SUCCEEDED(rtvHr)) {
 			const FLOAT ClearColor[4] = { 0.0f, 0.0f, 0.0f, 1.0f };
 			m_pDeviceContext->ClearRenderTargetView(pRenderTargetView, ClearColor);
 			pRenderTargetView->Release();
+		} else if (rifePresentation) {
+			RecordRifeD3DFailure(RIFE_D3D_FAILURE_RENDER_CREATE_RTV, rtvHr);
+			return rtvHr;
 		}
 	}
 
@@ -3080,15 +3785,20 @@ HRESULT CDX11VideoProcessor::Render(int field, const REFERENCE_TIME frameStartTi
 
 	if (!m_renderRect.IsRectEmpty()) {
 		hr = Process(pBackBuffer, m_srcRect, m_videoRect, m_FieldDrawn == 2);
+		if (FAILED(hr) && rifePresentation) {
+			RecordRifeD3DFailure(RIFE_D3D_FAILURE_RENDER_PROCESS, hr);
+			return hr;
+		}
 	}
 
-	if (!m_pPSHalfOUtoInterlace) {
+	if (!m_pPSHalfOUtoInterlace || rifePresentation) {
 		DrawSubtitles(pBackBuffer);
 	}
 
 	if (m_bShowStats) {
 		hr = DrawStats(pBackBuffer);
 	}
+	DrawToggleMessage(pBackBuffer);
 
 	if (m_bAlphaBitmapEnable) {
 		D3D11_TEXTURE2D_DESC desc;
@@ -3150,9 +3860,34 @@ HRESULT CDX11VideoProcessor::Render(int field, const REFERENCE_TIME frameStartTi
 		SyncFrameToStreamTime(frameStartTime);
 	}
 
+	const uint64_t presentStart = GetPreciseTick();
 	g_bPresent = true;
 	hr = m_pDXGISwapChain1->Present(1, 0);
 	g_bPresent = false;
+	const uint64_t presentCallTicks = GetPreciseTick() - presentStart;
+	m_DxgiPresentCallTiming.AddMicroseconds(
+		presentCallTicks * 1000000 / GetPreciseTicksPerSecondI());
+	if (SUCCEEDED(hr) && m_pDXGISwapChainMedia) {
+		if (m_DxgiMediaStatsPollCountdown == 0) {
+			DXGI_FRAME_STATISTICS_MEDIA mediaStats = {};
+			const HRESULT mediaHr = m_pDXGISwapChainMedia->GetFrameStatisticsMedia(&mediaStats);
+			m_DxgiMediaStatsHr.store(mediaHr, std::memory_order_relaxed);
+			if (SUCCEEDED(mediaHr)) {
+				const int mode = static_cast<int>(mediaStats.CompositionMode);
+				const int previousMode = m_DxgiPresentationMode.exchange(mode, std::memory_order_relaxed);
+				if (previousMode >= 0 && previousMode != mode) {
+					m_DxgiPresentationModeChanges.fetch_add(1, std::memory_order_relaxed);
+				}
+			}
+			m_DxgiMediaStatsPollCountdown = 29;
+		}
+		else {
+			--m_DxgiMediaStatsPollCountdown;
+		}
+	}
+	if (FAILED(hr) && rifePresentation) {
+		RecordRifeD3DFailure(RIFE_D3D_FAILURE_RENDER_PRESENT, hr);
+	}
 	DLogIf(FAILED(hr), L"CDX11VideoProcessor::Render() : Present() failed with error {}", HR2Str(hr));
 
 	m_RenderStats.presentticks = GetPreciseTick() - tick3;
@@ -3189,6 +3924,7 @@ HRESULT CDX11VideoProcessor::FillBlack()
 	if (m_bShowStats) {
 		hr = DrawStats(pBackBuffer);
 	}
+	DrawToggleMessage(pBackBuffer);
 
 	if (m_bAlphaBitmapEnable) {
 		D3D11_TEXTURE2D_DESC desc;
@@ -3218,17 +3954,444 @@ HRESULT CDX11VideoProcessor::FillBlack()
 	return hr;
 }
 
+unsigned CDX11VideoProcessor::ResolveMaxineUpscaleMode() const
+{
+	const unsigned quality = static_cast<unsigned>(std::clamp(m_iMaxineQuality,
+		static_cast<int>(MAXINE_QUALITY_Low), static_cast<int>(MAXINE_QUALITY_Ultra)));
+
+	switch (m_iMaxineSourceMode) {
+	case MAXINE_SOURCE_Bicubic:
+		return 0;
+	case MAXINE_SOURCE_HighBitrate:
+		return 15u + quality;
+	case MAXINE_SOURCE_StreamingMedium:
+	case MAXINE_SOURCE_StreamingUltra:
+		if (MaxineSupportsStreamingVSR(m_iMaxineGPU)) {
+			return m_iMaxineSourceMode == MAXINE_SOURCE_StreamingMedium ? MaxineStreamingMedium : MaxineStreamingUltra;
+		}
+		return quality;
+	case MAXINE_SOURCE_Auto:
+		if (m_dwSourceBitRate > 0
+				&& static_cast<unsigned long long>(m_dwSourceBitRate)
+					>= static_cast<unsigned long long>(m_iMaxineAutoBitrate) * 1000000ull) {
+			return 15u + quality;
+		}
+		[[fallthrough]];
+	default:
+		return quality;
+	}
+}
+
+bool CDX11VideoProcessor::GetMaxineVSRTargetSize(const CRect& dstRect, CSize& targetSize, bool& upscaleNeeded)
+{
+	return GetMaxineVSRTargetSizeForInput(dstRect,
+		CSize(static_cast<int>(m_srcRectWidth), static_cast<int>(m_srcRectHeight)),
+		false, targetSize, upscaleNeeded);
+}
+
+bool CDX11VideoProcessor::GetMaxineVSRTargetSizeForInput(const CRect& dstRect, const CSize& sourceSize,
+		const bool sourceAlreadyOriented, CSize& targetSize, bool& upscaleNeeded)
+{
+	targetSize = CSize(0, 0);
+	upscaleNeeded = false;
+	m_bMaxineOversampleClamped = false;
+
+#ifdef _WIN64
+	if (m_iMaxineOperation == MAXINE_OPERATION_Disabled) {
+		m_strMaxineVSRStatus = L"Disabled";
+		return false;
+	}
+	if (m_iMaxineOperation == MAXINE_OPERATION_Upscale
+            && m_iMaxineSourceMode != MAXINE_SOURCE_Bicubic && m_iMaxineAmount == 0) {
+        m_strMaxineVSRStatus = L"AI amount 0%: normal resizing (Maxine bypassed)";
+        return false;
+    }
+	if (m_VendorId != PCIV_NVIDIA) {
+		m_strMaxineVSRStatus = L"Requires an NVIDIA GPU";
+		return false;
+	}
+	const UINT sourceWidth = static_cast<UINT>(std::max<LONG>(0, sourceSize.cx));
+	const UINT sourceHeight = static_cast<UINT>(std::max<LONG>(0, sourceSize.cy));
+	if (!sourceWidth || !sourceHeight) {
+		m_strMaxineVSRStatus = L"Waiting for source dimensions";
+		return false;
+	}
+	if (m_iMaxineSourceLimit == SUPERRES_Disable) {
+		m_strMaxineVSRStatus = L"Maxine source limit is disabled";
+		return false;
+	}
+	if (!SourceMatchesSuperResLimit(sourceWidth, sourceHeight, m_iMaxineSourceLimit)) {
+		m_strMaxineVSRStatus = L"Source exceeds the selected Maxine limit";
+		return false;
+	}
+	if (SourceIsHDR()) {
+		m_strMaxineVSRStatus = L"HDR input is not supported yet";
+		return false;
+	}
+	if (m_bVPUseRTXVideoHDR) {
+		m_strMaxineVSRStatus = L"Disable RTX Video HDR to use Maxine";
+		return false;
+	}
+
+	if (m_iMaxineOperation == MAXINE_OPERATION_Denoise) {
+		if (m_iMaxineDenoise == MAXINE_FILTER_Off) {
+			m_strMaxineVSRStatus = L"Denoise-only operation has no selected strength";
+			return false;
+		}
+		targetSize = CSize(sourceWidth, sourceHeight);
+		m_strMaxineVSRStatus = L"Eligible for same-resolution denoise";
+		return true;
+	}
+	if (m_iMaxineOperation == MAXINE_OPERATION_Deblur) {
+		if (m_iMaxineDeblur == MAXINE_FILTER_Off) {
+			m_strMaxineVSRStatus = L"Deblur-only operation has no selected strength";
+			return false;
+		}
+		targetSize = CSize(sourceWidth, sourceHeight);
+		m_strMaxineVSRStatus = L"Eligible for same-resolution deblur";
+		return true;
+	}
+
+	unsigned long long targetWidth = 0;
+	unsigned long long targetHeight = 0;
+	if (m_iMaxineScale == MAXINE_SCALE_MatchOutput) {
+		const int dstWidth = dstRect.Width();
+		const int dstHeight = dstRect.Height();
+		if (dstWidth <= 0 || dstHeight <= 0) {
+			m_strMaxineVSRStatus = L"Invalid player output size";
+			return false;
+		}
+
+		// RIFE input already has the selected presentation geometry. Match its
+		// enhancement to the fitted video rectangle; applying the portrait source
+		// class rule here would upscale a display-sized image only to shrink it
+		// again. Raw source playback retains its existing resolution-class rule.
+		const CSize presentationSource = sourceAlreadyOriented ? sourceSize : GetRifeSourceContentSize();
+		MaxineSpatialSize baseTarget = sourceAlreadyOriented
+			? MaxineSpatialSize{ static_cast<uint32_t>(dstWidth), static_cast<uint32_t>(dstHeight) }
+			: ResolveMaxineMatchOutputBaseSize(
+			{ static_cast<uint32_t>(std::max<LONG>(0, presentationSource.cx)),
+			  static_cast<uint32_t>(std::max<LONG>(0, presentationSource.cy)) },
+			{ static_cast<uint32_t>(dstWidth), static_cast<uint32_t>(dstHeight) },
+			{ static_cast<uint32_t>(std::max<LONG>(0, m_DisplaySize.cx)),
+			  static_cast<uint32_t>(std::max<LONG>(0, m_DisplaySize.cy)) },
+			presentationSource.cy > presentationSource.cx);
+		if (!sourceAlreadyOriented && (m_iRotation == 90 || m_iRotation == 270)) {
+			std::swap(baseTarget.width, baseTarget.height);
+		}
+		if (!baseTarget.width || !baseTarget.height) {
+			m_strMaxineVSRStatus = L"Invalid player output size";
+			return false;
+		}
+
+		const int oversample = NormalizeMaxineOversample(m_iMaxineOversample);
+		targetWidth = (static_cast<unsigned long long>(baseTarget.width) * oversample + 50ull) / 100ull;
+		targetHeight = (static_cast<unsigned long long>(baseTarget.height) * oversample + 50ull) / 100ull;
+
+		const unsigned long long maxWidth = static_cast<unsigned long long>(sourceWidth) * 4ull;
+		const unsigned long long maxHeight = static_cast<unsigned long long>(sourceHeight) * 4ull;
+		if (targetWidth > maxWidth || targetHeight > maxHeight) {
+			const long double scaleX = static_cast<long double>(maxWidth) / targetWidth;
+			const long double scaleY = static_cast<long double>(maxHeight) / targetHeight;
+			const long double scale = std::min(scaleX, scaleY);
+			targetWidth = std::min(maxWidth, std::max<unsigned long long>(sourceWidth,
+				static_cast<unsigned long long>(std::llround(targetWidth * scale))));
+			targetHeight = std::min(maxHeight, std::max<unsigned long long>(sourceHeight,
+				static_cast<unsigned long long>(std::llround(targetHeight * scale))));
+			m_bMaxineOversampleClamped = true;
+		}
+	}
+	else {
+		const int scale = m_iMaxineScale;
+		if (scale != MAXINE_SCALE_4_3X && scale != MAXINE_SCALE_1_5X
+				&& scale != MAXINE_SCALE_2X && scale != MAXINE_SCALE_3X && scale != MAXINE_SCALE_4X) {
+			m_strMaxineVSRStatus = L"Invalid Maxine output-size setting";
+			return false;
+		}
+		targetWidth = (static_cast<unsigned long long>(sourceWidth) * scale + 50ull) / 100ull;
+		targetHeight = (static_cast<unsigned long long>(sourceHeight) * scale + 50ull) / 100ull;
+	}
+
+	// Anamorphic/cropped output can shrink one axis while enlarging the other.
+	// Keep the AI pass upscale-only; the final configured resizer handles reduction.
+	const auto envelope = ResolveMaxineUpscaleEnvelope({sourceWidth, sourceHeight},
+		{static_cast<uint32_t>(targetWidth), static_cast<uint32_t>(targetHeight)});
+	if (!envelope.width || !envelope.height) {
+		m_strMaxineVSRStatus = L"Aspect-correct output exceeds the Maxine 4x source limit";
+		return false;
+	}
+	targetWidth = envelope.width;
+	targetHeight = envelope.height;
+
+	if (targetWidth > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION
+			|| targetHeight > D3D11_REQ_TEXTURE2D_U_OR_V_DIMENSION) {
+		m_strMaxineVSRStatus = L"Selected Maxine output exceeds the D3D11 texture-size limit";
+		return false;
+	}
+
+	upscaleNeeded = targetWidth > sourceWidth || targetHeight > sourceHeight;
+	if (!upscaleNeeded) {
+		targetWidth = sourceWidth;
+		targetHeight = sourceHeight;
+		if (m_iMaxineDenoise == MAXINE_FILTER_Off && m_iMaxineDeblur == MAXINE_FILTER_Off) {
+			m_strMaxineVSRStatus = L"Player output does not require upscaling";
+			return false;
+		}
+	}
+
+	targetSize = CSize(static_cast<int>(targetWidth), static_cast<int>(targetHeight));
+	m_strMaxineVSRStatus = upscaleNeeded ? L"Eligible for Maxine upscaling" : L"Eligible for cleanup passes";
+	return true;
+#else
+	UNREFERENCED_PARAMETER(dstRect);
+	m_strMaxineVSRStatus = L"Requires a 64-bit build";
+	return false;
+#endif
+}
+
+bool CDX11VideoProcessor::ApplyMaxine(Tex2D_t*& pInputTexture, CRect& srcRect, const CSize& sourceSize,
+		const CSize& targetSize, const bool upscaleNeeded, const bool forceInputStaging,
+		const MpcvrRifeCudaOutput* cudaInput)
+{
+#ifdef _WIN64
+	m_bMaxineVSRUsed = false;
+	m_MaxineVSRInputSize = CSize(0, 0);
+	m_MaxineVSRSize = CSize(0, 0);
+	m_iMaxineResolvedMode = -1;
+	m_strMaxinePipeline.clear();
+
+	if (!pInputTexture || !pInputTexture->pShaderResource || sourceSize.cx <= 0 || sourceSize.cy <= 0) {
+		m_strMaxineVSRStatus = L"The source texture cannot be sampled";
+		return false;
+	}
+
+	// Amount affects the complete upscale/cleanup pipeline. Native VSR
+	// strength stays fixed at 100%. Retain the unenhanced frame
+	// only for this Process call; it must never survive a seek/source change.
+	const bool mixAmount = m_iMaxineOperation == MAXINE_OPERATION_Upscale
+		&& m_iMaxineSourceMode != MAXINE_SOURCE_Bicubic && m_iMaxineAmount < 100;
+	Tex2D_t original;
+	if (mixAmount) original = *pInputTexture;
+	const CRect originalRect = srcRect;
+
+	const CRect inputRect(0, 0, sourceSize.cx, sourceSize.cy);
+	D3D11_TEXTURE2D_DESC maxineInputDesc = {};
+	pInputTexture->pTexture->GetDesc(&maxineInputDesc);
+	// Keep precision already present in the SDR render or RIFE surface. The
+	// optional CUDA handoff currently supplies BGRA8 only.
+	const DXGI_FORMAT maxineFormat = !cudaInput && m_srcParams.CDepth > 8
+			&& (maxineInputDesc.Format == DXGI_FORMAT_R10G10B10A2_UNORM
+				|| maxineInputDesc.Format == DXGI_FORMAT_R16G16B16A16_FLOAT)
+		? DXGI_FORMAT_R10G10B10A2_UNORM : DXGI_FORMAT_B8G8R8A8_UNORM;
+	const bool directInputCompatible = maxineInputDesc.Format == maxineFormat
+		&& maxineInputDesc.SampleDesc.Count == 1
+		&& maxineInputDesc.Width == static_cast<UINT>(sourceSize.cx)
+		&& maxineInputDesc.Height == static_cast<UINT>(sourceSize.cy)
+		&& srcRect.left == 0 && srcRect.top == 0
+		&& srcRect.right == sourceSize.cx && srcRect.bottom == sourceSize.cy;
+	const bool directInput = CanUseDirectMaxineInput(directInputCompatible, forceInputStaging);
+
+	Tex2D_t* pMaxineResult = pInputTexture;
+	if (!directInput) {
+		const HRESULT inputCreateHr = m_TexMaxineInput.CheckCreate(m_pDevice,
+			maxineFormat, sourceSize.cx, sourceSize.cy, Tex2D_DefaultShaderRTarget);
+		if (FAILED(inputCreateHr)) {
+			m_strMaxineVSRStatus = L"Could not create the Maxine input texture";
+			return false;
+		}
+
+		// Only the RIFE handoff opts into the copy path; format conversion or
+		// resizing retains the existing point-sampled shader fallback.
+		const bool copiedBgra = maxineFormat == DXGI_FORMAT_B8G8R8A8_UNORM
+			&& !cudaInput && forceInputStaging && TryCopyMaxineBgraInput(m_pDeviceContext,
+			pInputTexture->pTexture, m_TexMaxineInput.pTexture, srcRect);
+		const HRESULT copyHr = cudaInput || copiedBgra ? S_OK : TextureCopyRect(*pInputTexture, m_TexMaxineInput.pTexture,
+			srcRect, inputRect, m_pPS_Simple, nullptr, 0, false);
+		if (FAILED(copyHr)) {
+			m_strMaxineVSRStatus = L"Could not convert the source to the Maxine input format";
+			return false;
+		}
+		pMaxineResult = &m_TexMaxineInput;
+	}
+	CSize currentSize = sourceSize;
+	bool passesOk = true;
+	bool ranPass = false;
+	const MpcvrRifeCudaOutput* pendingCudaInput = cudaInput;
+	int activePassCount = 0;
+	if (m_iMaxineOperation == MAXINE_OPERATION_Upscale) {
+		activePassCount += upscaleNeeded ? 1 : 0;
+		activePassCount += m_iMaxineDenoise != MAXINE_FILTER_Off ? 1 : 0;
+		activePassCount += m_iMaxineDeblur != MAXINE_FILTER_Off ? 1 : 0;
+	} else {
+		activePassCount = 1;
+	}
+	const bool releaseD3DImagesAfterRun = activePassCount > 1;
+	const bool throttleMaxineForRife = m_pFrameInterpolationTexture != nullptr
+		&& m_pFilter->m_Sets.iRifeMode != RIFE_MODE_Disabled;
+	const bool waitForMaxineD3DInput = MaxinePlaybackInputWait
+		|| m_pFilter->m_filterState == State_Paused;
+
+	auto AppendPassName = [&](const wchar_t* name) {
+		if (!m_strMaxinePipeline.empty()) {
+			m_strMaxinePipeline.append(L" -> ");
+		}
+		m_strMaxinePipeline.append(name);
+	};
+
+	auto RunPass = [&](const MaxinePass pass) {
+		Tex2D_t* pOutput = nullptr;
+		CNvidiaMaxineVSR* pEffect = nullptr;
+		CSize outputSize = currentSize;
+		unsigned mode = 0;
+		const wchar_t* passName = nullptr;
+
+		switch (pass) {
+		case MaxinePass::Upscale:
+			if (m_iMaxineOperation != MAXINE_OPERATION_Upscale || !upscaleNeeded) {
+				return true;
+			}
+			pOutput = &m_TexMaxineVSR;
+			pEffect = &m_MaxineVSR;
+			outputSize = targetSize;
+			mode = ResolveMaxineUpscaleMode();
+			m_iMaxineResolvedMode = static_cast<int>(mode);
+			passName = L"Upscale";
+			break;
+		case MaxinePass::Denoise:
+			if (m_iMaxineDenoise == MAXINE_FILTER_Off
+					|| (m_iMaxineOperation != MAXINE_OPERATION_Upscale
+						&& m_iMaxineOperation != MAXINE_OPERATION_Denoise)) {
+				return true;
+			}
+			pOutput = &m_TexMaxineDenoise;
+			pEffect = &m_MaxineDenoise;
+			mode = 7u + static_cast<unsigned>(m_iMaxineDenoise);
+			passName = L"Denoise";
+			break;
+		case MaxinePass::Deblur:
+			if (m_iMaxineDeblur == MAXINE_FILTER_Off
+					|| (m_iMaxineOperation != MAXINE_OPERATION_Upscale
+						&& m_iMaxineOperation != MAXINE_OPERATION_Deblur)) {
+				return true;
+			}
+			pOutput = &m_TexMaxineDeblur;
+			pEffect = &m_MaxineDeblur;
+			mode = 11u + static_cast<unsigned>(m_iMaxineDeblur);
+			passName = L"Deblur";
+			break;
+		}
+
+		const HRESULT createHr = pOutput->CheckCreate(m_pDevice, maxineFormat,
+			outputSize.cx, outputSize.cy, Tex2D_DefaultShaderRTarget);
+		if (FAILED(createHr)) {
+			m_strMaxineVSRStatus = std::format(L"Could not create the Maxine {} texture", passName);
+			return false;
+		}
+		if (!pEffect->Process(m_pDeviceContext, pMaxineResult->pTexture,
+				pOutput->pTexture, mode, m_iMaxineGPU, releaseD3DImagesAfterRun,
+				throttleMaxineForRife, waitForMaxineD3DInput, pendingCudaInput,
+				pass == MaxinePass::Upscale ? m_iMaxineStrength : 100)) {
+			if (pEffect->IsModelLoading()) {
+				m_strMaxineVSRStatus = pEffect->GetStatus();
+				return false;
+			}
+			m_strMaxineVSRStatus = std::format(L"{} failed: {} ({}x{} -> {}x{}, mode {})",
+				passName, pEffect->GetStatus(), currentSize.cx, currentSize.cy,
+				outputSize.cx, outputSize.cy, mode);
+			return false;
+		}
+
+		pMaxineResult = pOutput;
+		pendingCudaInput = nullptr;
+		currentSize = outputSize;
+		ranPass = true;
+		AppendPassName(passName);
+		if (m_strMaxineRuntimeInfo.empty()) {
+			m_strMaxineRuntimeInfo = pEffect->GetRuntimeInfo();
+		}
+		return true;
+	};
+
+	if (m_iMaxineOperation == MAXINE_OPERATION_Upscale) {
+		for (const MaxinePass pass : GetMaxinePassOrder(m_iMaxinePipeline)) {
+			if (!RunPass(pass)) {
+				passesOk = false;
+				break;
+			}
+		}
+	}
+	else {
+		passesOk = RunPass(m_iMaxineOperation == MAXINE_OPERATION_Denoise
+			? MaxinePass::Denoise : MaxinePass::Deblur);
+	}
+
+	if (passesOk && ranPass) {
+		if (mixAmount) {
+			m_MaxineAmountSource = original;
+			m_MaxineAmountSourceRect = originalRect;
+			m_MaxineAmountExpectedTexture = pMaxineResult->pTexture;
+			m_bMaxineAmountPending = true;
+		}
+		pInputTexture = pMaxineResult;
+		srcRect.SetRect(0, 0, currentSize.cx, currentSize.cy);
+		m_bMaxineVSRUsed = true;
+		m_MaxineVSRInputSize = sourceSize;
+		m_MaxineVSRSize = currentSize;
+		m_strMaxineVSRStatus = L"Active";
+		return true;
+	}
+	return false;
+#else
+	UNREFERENCED_PARAMETER(pInputTexture);
+	UNREFERENCED_PARAMETER(srcRect);
+	UNREFERENCED_PARAMETER(sourceSize);
+	UNREFERENCED_PARAMETER(targetSize);
+	UNREFERENCED_PARAMETER(upscaleNeeded);
+	UNREFERENCED_PARAMETER(cudaInput);
+	return false;
+#endif
+}
+
 void CDX11VideoProcessor::UpdateTexures()
 {
+	// A prepared image must not outlive a change of Maxine settings or sizing.
+	m_RifePreparedMaxineKey.Clear();
+	m_bMaxineAmountPending = false;
+	m_bMaxineAmountBaselineOriented = false;
+	m_MaxineAmountExpectedTexture = nullptr;
+	m_MaxineAmountSource.Release();
+	m_TexMaxineAmountEnhanced.Release();
+	m_TexMaxineAmountBaseline.Release();
+	m_TexMaxineAmountVPBaseline.Release();
 	if (!m_srcWidth || !m_srcHeight) {
 		return;
 	}
 
+	// D3D11 textures registered with CUDA must be unregistered before the
+	// renderer releases or recreates them.
+	m_MaxineVSR.Reset();
+	m_MaxineDenoise.Reset();
+	m_MaxineDeblur.Reset();
+	m_bMaxineVSRUsed = false;
+	m_MaxineVSRInputSize = CSize(0, 0);
+	m_MaxineVSRSize = CSize(0, 0);
+	m_iMaxineResolvedMode = -1;
+	m_strMaxinePipeline.clear();
+	m_strMaxineRuntimeInfo.clear();
+	m_TexMaxineInput.Release();
+	m_TexMaxineVSR.Release();
+	m_TexMaxineDenoise.Release();
+	m_TexMaxineDeblur.Release();
+
 	// TODO: try making w and h a multiple of 128.
 	HRESULT hr = S_OK;
+	CSize maxineTargetSize;
+	bool maxineUpscaleNeeded = false;
+	const bool canUseMaxineVSR = GetMaxineVSRTargetSize(m_videoRect, maxineTargetSize, maxineUpscaleNeeded);
+	UNREFERENCED_PARAMETER(maxineUpscaleNeeded);
 
 	if (m_D3D11VP.IsReady()) {
-		if (m_bVPScaling) {
+		if (m_bVPScaling && !canUseMaxineVSR) {
 			CSize texsize = m_videoRect.Size();
 			hr = m_TexConvertOutput.CheckCreate(m_pDevice, m_D3D11OutputFmt, texsize.cx, texsize.cy, Tex2D_DefaultShaderRTarget);
 			if (FAILED(hr)) {
@@ -3245,9 +4408,10 @@ void CDX11VideoProcessor::UpdateTexures()
 
 void CDX11VideoProcessor::UpdatePostScaleTexures()
 {
+	const DXGI_FORMAT postScaleFmt = GetPostScaleTexFormat(m_InternalTexFmt);
 	const bool needDither =
-		(m_SwapChainFmt == DXGI_FORMAT_B8G8R8A8_UNORM && m_InternalTexFmt != DXGI_FORMAT_B8G8R8A8_UNORM
-		|| m_SwapChainFmt == DXGI_FORMAT_R10G10B10A2_UNORM && m_InternalTexFmt == DXGI_FORMAT_R16G16B16A16_FLOAT);
+		(m_SwapChainFmt == DXGI_FORMAT_B8G8R8A8_UNORM && postScaleFmt != DXGI_FORMAT_B8G8R8A8_UNORM
+		|| m_SwapChainFmt == DXGI_FORMAT_R10G10B10A2_UNORM && postScaleFmt == DXGI_FORMAT_R16G16B16A16_FLOAT);
 
 	m_bFinalPass = (m_bUseDither && needDither && m_TexDither.pTexture);
 	if (m_bFinalPass) {
@@ -3259,7 +4423,7 @@ void CDX11VideoProcessor::UpdatePostScaleTexures()
 	}
 
 	const UINT numPostScaleSteps = GetPostScaleSteps();
-	HRESULT hr = m_TexsPostScale.CheckCreate(m_pDevice, m_InternalTexFmt, m_windowRect.Width(), m_windowRect.Height(), numPostScaleSteps);
+	HRESULT hr = m_TexsPostScale.CheckCreate(m_pDevice, postScaleFmt, m_windowRect.Width(), m_windowRect.Height(), numPostScaleSteps);
 	//UpdateStatsPostProc();
 }
 
@@ -3437,11 +4601,14 @@ HRESULT CDX11VideoProcessor::ConvertColorPass(ID3D11Texture2D* pRenderTarget)
 		return hr;
 	}
 
+	D3D11_TEXTURE2D_DESC targetDesc = {};
+	pRenderTarget->GetDesc(&targetDesc);
+
 	D3D11_VIEWPORT VP;
 	VP.TopLeftX = 0;
 	VP.TopLeftY = 0;
-	VP.Width = (FLOAT)m_TexConvertOutput.desc.Width;
-	VP.Height = (FLOAT)m_TexConvertOutput.desc.Height;
+	VP.Width = (FLOAT)targetDesc.Width;
+	VP.Height = (FLOAT)targetDesc.Height;
 	VP.MinDepth = 0.0f;
 	VP.MaxDepth = 1.0f;
 
@@ -3482,8 +4649,107 @@ HRESULT CDX11VideoProcessor::ConvertColorPass(ID3D11Texture2D* pRenderTarget)
 	return hr;
 }
 
-HRESULT CDX11VideoProcessor::ResizeShaderPass(const Tex2D_t& Tex, ID3D11Texture2D* pRenderTarget, const CRect& srcRect, const CRect& dstRect, const int rotation)
+HRESULT CDX11VideoProcessor::ResizeShaderPass(const Tex2D_t& Tex, ID3D11Texture2D* pRenderTarget, const CRect& srcRect, const CRect& dstRect, const int rotation, const bool flip)
 {
+	if (m_bMaxineAmountPending && Tex.pTexture == m_MaxineAmountExpectedTexture) {
+		const Tex2D_t original = m_MaxineAmountSource;
+		const CRect originalRect = m_MaxineAmountSourceRect;
+		const int baselineRotation = m_bMaxineAmountBaselineOriented ? 0 : rotation;
+		const bool baselineUsesVP = m_bMaxineAmountBaselineOriented;
+		m_bMaxineAmountPending = false;
+		m_bMaxineAmountBaselineOriented = false;
+		m_MaxineAmountExpectedTexture = nullptr;
+		m_MaxineAmountSource.Release();
+		if (dstRect.IsRectEmpty() || !original.pShaderResource) return E_INVALIDARG;
+		if (m_iMaxineAmount == 0) {
+			return ResizeShaderPass(original, pRenderTarget, originalRect, dstRect, baselineRotation, flip);
+		}
+
+		D3D11_TEXTURE2D_DESC targetDesc = {};
+		pRenderTarget->GetDesc(&targetDesc);
+		const Tex2D_t* enhanced = &Tex;
+		CPoint enhancedOffset(srcRect.left - dstRect.left, srcRect.top - dstRect.top);
+		HRESULT amountHr;
+		// Sample the Maxine result directly when the intermediate draw would
+		// only move its pixels. Preserve any resize, transform or format conversion.
+		if (srcRect.Size() != dstRect.Size() || rotation != 0 || flip
+				|| Tex.desc.Format != targetDesc.Format || Tex.pTexture == pRenderTarget) {
+			amountHr = m_TexMaxineAmountEnhanced.CheckCreate(m_pDevice,
+				targetDesc.Format, targetDesc.Width, targetDesc.Height, Tex2D_DefaultShaderRTarget);
+			if (FAILED(amountHr)) return amountHr;
+			amountHr = ResizeShaderPass(Tex, m_TexMaxineAmountEnhanced.pTexture,
+				srcRect, dstRect, rotation, flip);
+			if (FAILED(amountHr)) return amountHr;
+			enhanced = &m_TexMaxineAmountEnhanced;
+			enhancedOffset = CPoint(0, 0);
+		}
+
+		// Fuse only when the normal policy actually selects one-pass Jinc2m.
+		// Other filters use the ordinary two-axis/50%-reduction decisions.
+		const bool quarterTurn = baselineRotation == 90 || baselineRotation == 270;
+		const int w1 = quarterTurn ? originalRect.Height() : originalRect.Width();
+		const int h1 = quarterTurn ? originalRect.Width() : originalRect.Height();
+		const int k = m_bInterpolateAt50pct ? 2 : 1;
+		const bool fusedJinc = !baselineUsesVP && m_iUpscaling == UPSCALE_Jinc2
+			&& w1 != dstRect.Width() && h1 != dstRect.Height()
+			&& w1 <= k * dstRect.Width() && h1 <= k * dstRect.Height();
+		Tex2D_t baseline;
+		CRect baselineRect;
+		int drawRotation = 0;
+		bool drawFlip = false;
+		ID3D11PixelShader** blendShader;
+		UINT resource;
+		if (fusedJinc) {
+			baseline = original;
+			baselineRect = originalRect;
+			drawRotation = baselineRotation;
+			drawFlip = flip;
+			blendShader = &m_pPSMaxineAmount.p;
+			resource = IDF_PS_11_MAXINE_AMOUNT;
+		} else {
+			amountHr = m_TexMaxineAmountBaseline.CheckCreate(m_pDevice,
+				targetDesc.Format, targetDesc.Width, targetDesc.Height, Tex2D_DefaultShaderRTarget);
+			if (FAILED(amountHr)) return amountHr;
+			amountHr = ResizeShaderPass(original, m_TexMaxineAmountBaseline.pTexture,
+				originalRect, dstRect, baselineRotation, flip);
+			if (FAILED(amountHr)) return amountHr;
+			baseline = m_TexMaxineAmountBaseline;
+			baselineRect = dstRect;
+			blendShader = &m_pPSMaxineMix.p;
+			resource = IDF_PS_11_MAXINE_MIX;
+		}
+		if (!*blendShader) {
+			amountHr = CreatePShaderFromResource(blendShader, resource);
+			if (FAILED(amountHr)) return amountHr;
+		}
+		if (!m_pMaxineAmountConstants) {
+			D3D11_BUFFER_DESC desc = {};
+			desc.ByteWidth = 16;
+			desc.Usage = D3D11_USAGE_DYNAMIC;
+			desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+			desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+			amountHr = m_pDevice->CreateBuffer(&desc, nullptr, &m_pMaxineAmountConstants);
+			if (FAILED(amountHr)) return amountHr;
+		}
+		const float constants[4] = {static_cast<float>(enhancedOffset.x),
+			static_cast<float>(enhancedOffset.y), m_iMaxineAmount / 100.0f, 0};
+		D3D11_MAPPED_SUBRESOURCE mapped = {};
+		amountHr = m_pDeviceContext->Map(m_pMaxineAmountConstants, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
+		if (FAILED(amountHr)) return amountHr;
+		memcpy(mapped.pData, constants, sizeof(constants));
+		m_pDeviceContext->Unmap(m_pMaxineAmountConstants, 0);
+		m_pDeviceContext->OMSetRenderTargets(0, nullptr, nullptr);
+		m_pDeviceContext->PSSetShaderResources(1, 1, &enhanced->pShaderResource.p);
+		m_pDeviceContext->PSSetConstantBuffers(1, 1, &m_pMaxineAmountConstants.p);
+		amountHr = TextureResizeShader(baseline, pRenderTarget, baselineRect, dstRect,
+			*blendShader, drawRotation, drawFlip);
+		ID3D11ShaderResourceView* emptyView = nullptr;
+		ID3D11Buffer* emptyBuffer = nullptr;
+		m_pDeviceContext->PSSetShaderResources(1, 1, &emptyView);
+		m_pDeviceContext->PSSetConstantBuffers(1, 1, &emptyBuffer);
+		return amountHr;
+	}
+
 	HRESULT hr = S_OK;
 	const int w2 = dstRect.Width();
 	const int h2 = dstRect.Height();
@@ -3516,7 +4782,7 @@ HRESULT CDX11VideoProcessor::ResizeShaderPass(const Tex2D_t& Tex, ID3D11Texture2
 
 		if (resizerX == resizerY) {
 			// one pass resize
-			hr = TextureResizeShader(Tex, pRenderTarget, srcRect, dstRect, resizerX, rotation, m_bFlip);
+			hr = TextureResizeShader(Tex, pRenderTarget, srcRect, dstRect, resizerX, rotation, flip);
 			DLogIf(FAILED(hr), L"CDX11VideoProcessor::ResizeShaderPass() : failed with error {}", HR2Str(hr));
 
 			return hr;
@@ -3544,22 +4810,22 @@ HRESULT CDX11VideoProcessor::ResizeShaderPass(const Tex2D_t& Tex, ID3D11Texture2
 		CRect resizeRect(dstRect.left, 0, dstRect.right, texHeight);
 
 		// First resize pass
-		hr = TextureResizeShader(Tex, m_TexResize.pTexture, srcRect, resizeRect, resizerX, rotation, m_bFlip);
+		hr = TextureResizeShader(Tex, m_TexResize.pTexture, srcRect, resizeRect, resizerX, rotation, flip);
 		// Second resize pass
 		hr = TextureResizeShader(m_TexResize, pRenderTarget, resizeRect, dstRect, resizerY, 0, false);
 	}
 	else {
 		if (resizerX) {
 			// one pass resize for width
-			hr = TextureResizeShader(Tex, pRenderTarget, srcRect, dstRect, resizerX, rotation, m_bFlip);
+			hr = TextureResizeShader(Tex, pRenderTarget, srcRect, dstRect, resizerX, rotation, flip);
 		}
 		else if (resizerY) {
 			// one pass resize for height
-			hr = TextureResizeShader(Tex, pRenderTarget, srcRect, dstRect, resizerY, rotation, m_bFlip);
+			hr = TextureResizeShader(Tex, pRenderTarget, srcRect, dstRect, resizerY, rotation, flip);
 		}
 		else {
 			// no resize
-			hr = TextureCopyRect(Tex, pRenderTarget, srcRect, dstRect, m_pPS_Simple, nullptr, rotation, m_bFlip);
+			hr = TextureCopyRect(Tex, pRenderTarget, srcRect, dstRect, m_pPS_Simple, nullptr, rotation, flip);
 		}
 	}
 
@@ -3611,6 +4877,55 @@ HRESULT CDX11VideoProcessor::FinalPass(const Tex2D_t& Tex, ID3D11Texture2D* pRen
 	ID3D11ShaderResourceView* views[1] = {};
 	m_pDeviceContext->PSSetShaderResources(1, 1, views);
 
+	return hr;
+}
+
+void CDX11VideoProcessor::UpdateSdrEnhanceShader()
+{
+	if (m_iSdrEnhanceMode == SDR_ENHANCE_Off || SourceIsHDR() || m_bVPUseRTXVideoHDR) {
+		m_pPSSdrEnhance.Release();
+		m_SdrEnhanceTimer.Release();
+		return;
+	}
+	if (!m_pPSSdrEnhance) {
+		EXECUTE_ASSERT(S_OK == CreatePShaderFromResource(&m_pPSSdrEnhance, IDF_PS_11_SDR_ENHANCE));
+	}
+}
+
+HRESULT CDX11VideoProcessor::SdrEnhancePass(const Tex2D_t& Tex, ID3D11Texture2D* pRenderTarget, const CRect& rect,
+	const bool rifeSourcePreparation)
+{
+	HRESULT hr = S_OK;
+	if (!m_pSdrEnhanceConstants) {
+		D3D11_BUFFER_DESC desc = {};
+		desc.ByteWidth = 32;
+		desc.Usage = D3D11_USAGE_DYNAMIC;
+		desc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+		desc.CPUAccessFlags = D3D11_CPU_ACCESS_WRITE;
+		hr = m_pDevice->CreateBuffer(&desc, nullptr, &m_pSdrEnhanceConstants);
+		if (FAILED(hr)) return hr;
+	}
+
+	// The split is in render-target pixels, so it stays at the middle of the
+	// video in source-sized RIFE input and in the presentation-sized frame.
+	const bool split = m_iSdrEnhanceMode == SDR_ENHANCE_Split;
+	const float constants[8] = {
+		m_iSdrEnhanceContrast / 100.0f, m_iSdrEnhancePivot / 100.0f,
+		m_iSdrEnhanceVibrance / 100.0f, m_iSdrEnhanceSkinProtection / 100.0f,
+		split ? rect.left + rect.Width() * 0.5f : -1.0f, std::max(1.0f, rect.Width() / 1920.0f),
+		0, 0
+	};
+	D3D11_MAPPED_SUBRESOURCE mapped = {};
+	hr = m_pDeviceContext->Map(m_pSdrEnhanceConstants, 0, D3D11_MAP_WRITE_DISCARD, 0, &mapped);
+	if (FAILED(hr)) return hr;
+	memcpy(mapped.pData, constants, sizeof(constants));
+	m_pDeviceContext->Unmap(m_pSdrEnhanceConstants, 0);
+
+	m_SdrEnhanceTimer.Begin(m_pDevice, m_pDeviceContext);
+	hr = TextureCopyRect(Tex, pRenderTarget, rect, rect, m_pPSSdrEnhance, m_pSdrEnhanceConstants, 0, false);
+	m_SdrEnhanceTimer.End(m_pDeviceContext);
+	m_SdrEnhanceSize = rect.Size();
+	m_bSdrEnhanceBeforeInterpolation = rifeSourcePreparation || m_iFrameInterpolationMode != FRUC_MODE_Disabled;
 	return hr;
 }
 
@@ -3670,8 +4985,98 @@ void CDX11VideoProcessor::DrawSubtitles(ID3D11Texture2D* pRenderTarget)
 	}
 }
 
-HRESULT CDX11VideoProcessor::Process(ID3D11Texture2D* pRenderTarget, const CRect& srcRect, const CRect& dstRect, const bool second)
+HRESULT CDX11VideoProcessor::Process(ID3D11Texture2D* pRenderTarget, const CRect& srcRect, const CRect& dstRect,
+		const bool second, const bool rifeSourcePreparation)
 {
+	m_bRifeOutputSharpenApplied = false;
+	if (!m_pFrameInterpolationTexture) UpdateRifeVsrSourceRequest(rifeSourcePreparation);
+	m_bMaxineAmountPending = false;
+	m_bMaxineAmountBaselineOriented = false;
+	m_MaxineAmountExpectedTexture = nullptr;
+	m_MaxineAmountSource.Release();
+	if (!rifeSourcePreparation) {
+		m_bRifeUpscaleUsed = false;
+		m_strRifeUpscaleStatus.clear();
+	}
+	if (m_pFrameInterpolationTexture && m_pFrameInterpolationView) {
+		Tex2D_t prepared;
+		prepared.pTexture = m_pFrameInterpolationTexture;
+		prepared.pShaderResource = m_pFrameInterpolationView;
+		m_pFrameInterpolationTexture->GetDesc(&prepared.desc);
+		const CSize contentSize = GetRifePresentationContentSize(m_RifeRenderingSurface);
+		const CRect contentRect(
+			0,
+			0,
+			std::min<UINT>(static_cast<UINT>(std::max<LONG>(0, contentSize.cx)), prepared.desc.Width),
+			std::min<UINT>(static_cast<UINT>(std::max<LONG>(0, contentSize.cy)), prepared.desc.Height));
+		if (contentRect.IsRectEmpty() || dstRect.IsRectEmpty()) {
+			return E_FAIL;
+		}
+		if (m_TexRifePreparedMaxine.pTexture
+				&& m_RifePreparedMaxineKey.Matches(m_FrameInterpolationGeneration.load(),
+					m_rtStart, m_RifeRenderingSurface)
+				&& m_RifePreparedMaxineDestRect == dstRect) {
+			m_bMaxineVSRUsed = true;
+			m_MaxineVSRInputSize = contentRect.Size();
+			m_MaxineVSRSize = m_RifePreparedMaxineSize;
+			m_iMaxineResolvedMode = m_RifePreparedMaxineMode;
+			m_bMaxineOversampleClamped = m_RifePreparedMaxineOversampleClamped;
+			m_strMaxinePipeline = m_RifePreparedMaxinePipeline;
+			m_strMaxineVSRStatus = m_RifePreparedMaxineStatus;
+			return ResizeRifePresentation(m_TexRifePreparedMaxine, pRenderTarget,
+				m_RifePreparedMaxineInputRect, dstRect);
+		}
+
+		// RIFE works on the explicitly selected, presentation-oriented image.
+		// Apply Maxine after interpolation so generated frames receive the same
+		// enhancement as source frames and Match output uses the real player size.
+		Tex2D_t* pInputTexture = &prepared;
+		CRect inputRect = contentRect;
+		m_bMaxineVSRUsed = false;
+		m_MaxineVSRInputSize = CSize(0, 0);
+		m_MaxineVSRSize = CSize(0, 0);
+		m_iMaxineResolvedMode = -1;
+		m_strMaxinePipeline.clear();
+		CSize maxineTargetSize;
+		bool maxineUpscaleNeeded = false;
+		const auto cudaOutput = m_RifeRenderingSurface < FrameInterpolationSurfaceCount
+			? m_FrameInterpolationPresentationSurfaces[m_RifeRenderingSurface].cudaOutput : nullptr;
+		bool enhanced = false;
+		const bool canUseMaxine = GetMaxineVSRTargetSizeForInput(dstRect, contentRect.Size(), true,
+			maxineTargetSize, maxineUpscaleNeeded);
+		bool cudaExported = false;
+		// Partial blending also needs the original image in D3D. At zero or
+		// when Maxine is ineligible, the fallback below performs the sole export.
+		if (cudaOutput && canUseMaxine && m_iMaxineOperation == MAXINE_OPERATION_Upscale
+				&& m_iMaxineSourceMode != MAXINE_SOURCE_Bicubic && m_iMaxineAmount < 100) {
+			if (!cudaOutput->Export(m_pFrameInterpolationTexture)) return E_FAIL;
+			cudaExported = true;
+		}
+		if (canUseMaxine) {
+			// RIFE keeps its input/output D3D11 textures CUDA-registered between
+			// inference calls. NvCV cannot register the same resource independently,
+			// so always stage RIFE-owned presentation textures before Maxine interop.
+			enhanced = ApplyMaxine(pInputTexture, inputRect, contentRect.Size(),
+				maxineTargetSize, maxineUpscaleNeeded, true, cudaOutput ? &cudaOutput->GetImage() : nullptr);
+		}
+		// A setting/size/GPU/runtime change may reject the optional handoff.
+		// Export the complete padded image before any shader samples the surface.
+		if (cudaOutput && !enhanced) {
+			if (!cudaExported && !cudaOutput->Export(m_pFrameInterpolationTexture)) return E_FAIL;
+			// Unsupported bindings/settings must still receive the same Maxine
+			// processing as source frames through the ordinary D3D route.
+			if (canUseMaxine) {
+				ApplyMaxine(pInputTexture, inputRect, contentRect.Size(),
+					maxineTargetSize, maxineUpscaleNeeded, true);
+			}
+		}
+		// Original and generated RIFE frames need a real VP upscale for native
+		// RTX VSR. Source preparation remains at the selected inference size.
+		// Maxine selection excludes this route even when its effect is ineligible.
+		if (TryRifeVideoProcessorUpscale(*pInputTexture, pRenderTarget, inputRect, dstRect)) return S_OK;
+		return ResizeRifePresentation(*pInputTexture, pRenderTarget, inputRect, dstRect);
+	}
+
 	HRESULT hr = S_OK;
 	m_bDitherUsed = false;
 	int rotation = m_iRotation;
@@ -3680,12 +5085,61 @@ HRESULT CDX11VideoProcessor::Process(ID3D11Texture2D* pRenderTarget, const CRect
 	Tex2D_t* pInputTexture = nullptr;
 
 	const UINT numSteps = GetPostScaleSteps();
+	CSize maxineTargetSize;
+	bool maxineUpscaleNeeded = false;
+	// RIFE source preparation uses its working size. Maxine is applied to
+	// the source and generated RIFE presentation frames after interpolation.
+	const bool canUseMaxineVSR = !rifeSourcePreparation
+		&& GetMaxineVSRTargetSize(dstRect, maxineTargetSize, maxineUpscaleNeeded);
+	Tex2D_t* pConvertOutput = &m_TexConvertOutput;
+	CTex2DRing* pPostScaleTextures = &m_TexsPostScale;
 
-	if (m_D3D11VP.IsReady()) {
+	if (rifeSourcePreparation) {
+		pConvertOutput = &m_TexRifeConvertOutput;
+		pPostScaleTextures = &m_TexsRifePostScale;
+
+		// Keep the VP pass in unrotated source space. Rotation is applied by
+		// ResizeShaderPass below so the RIFE input geometry remains stable.
+		const auto convertPolicy = ResolveRifeVpIntermediateSize(
+			{ m_srcRectWidth, m_srcRectHeight },
+			{ static_cast<uint32_t>(std::max<LONG>(0, dstRect.Width())),
+			  static_cast<uint32_t>(std::max<LONG>(0, dstRect.Height())) },
+			m_D3D11VP.IsReady() && m_bVPScaling, canUseMaxineVSR, m_iRotation);
+		const CSize convertSize(
+			static_cast<int>(convertPolicy.width), static_cast<int>(convertPolicy.height));
+
+		const DXGI_FORMAT convertFormat = m_D3D11VP.IsReady() ? m_D3D11OutputFmt : m_InternalTexFmt;
+		hr = pConvertOutput->CheckCreate(m_pDevice, convertFormat,
+			convertSize.cx, convertSize.cy, Tex2D_DefaultShaderRTarget);
+		if (FAILED(hr)) {
+			return hr;
+		}
+
+		hr = pPostScaleTextures->CheckCreate(m_pDevice, GetPostScaleTexFormat(GetRifeSurfaceFormat()),
+			dstRect.Width(), dstRect.Height(), numSteps);
+		if (FAILED(hr)) {
+			return hr;
+		}
+	}
+
+	bool amountVpBaselinePrepared = false;
+    if (m_D3D11VP.IsReady()) {
+        if (canUseMaxineVSR && m_bVPScaling && m_iMaxineOperation == MAXINE_OPERATION_Upscale
+                && m_iMaxineSourceMode != MAXINE_SOURCE_Bicubic && m_iMaxineAmount < 100) {
+            // Same source/field and configured VP rotation as normal resizing.
+            // This precedes the temporary identity rotation used for Maxine.
+            hr = m_TexMaxineAmountVPBaseline.CheckCreate(m_pDevice, m_D3D11OutputFmt,
+                dstRect.Width(), dstRect.Height(), Tex2D_DefaultShaderRTarget);
+            if (FAILED(hr)) return hr;
+            hr = D3D11VPPass(m_TexMaxineAmountVPBaseline.pTexture, srcRect,
+                CRect(0, 0, dstRect.Width(), dstRect.Height()), second);
+            if (FAILED(hr)) return hr;
+            amountVpBaselinePrepared = true;
+        }
 		if (!(m_iSwapEffect == SWAPEFFECT_Discard && (m_VendorId == PCIV_AMDATI || m_VendorId == PCIV_INTEL))) {
-			const bool bNeedShaderTransform =
-				(m_TexConvertOutput.desc.Width != dstRect.Width() || m_TexConvertOutput.desc.Height != dstRect.Height() || m_bFlip
-				|| dstRect.right > m_windowRect.right || dstRect.bottom > m_windowRect.bottom)
+			const bool bNeedShaderTransform = rifeSourcePreparation || canUseMaxineVSR ||
+				(pConvertOutput->desc.Width != dstRect.Width() || pConvertOutput->desc.Height != dstRect.Height() || m_bFlip
+				|| (!rifeSourcePreparation && (dstRect.right > m_windowRect.right || dstRect.bottom > m_windowRect.bottom)))
 				|| (m_bHdrPassthroughSupport && (m_bHdrPassthrough || m_bHdrLocalToneMapping)); // At least on Nvidia we can sometimes get the "D3D11: Removing Device" error here when HDR Passthrough.
 			if (!bNeedShaderTransform && !numSteps) {
 				m_bVPScalingUseShaders = false;
@@ -3695,31 +5149,57 @@ HRESULT CDX11VideoProcessor::Process(ID3D11Texture2D* pRenderTarget, const CRect
 			}
 		}
 
-		CRect rect(0, 0, m_TexConvertOutput.desc.Width, m_TexConvertOutput.desc.Height);
-		hr = D3D11VPPass(m_TexConvertOutput.pTexture, rSrc, rect, second);
-		pInputTexture = &m_TexConvertOutput;
+		CRect rect(0, 0, pConvertOutput->desc.Width, pConvertOutput->desc.Height);
+		const bool deferRotationForMaxine = canUseMaxineVSR && m_iRotation != 0;
+		const bool deferRotationForRife = rifeSourcePreparation && m_iRotation != 0;
+		const bool deferRotation = deferRotationForMaxine || deferRotationForRife;
+		if (deferRotation) {
+			m_D3D11VP.SetRotation(D3D11_VIDEO_PROCESSOR_ROTATION_IDENTITY);
+		}
+		hr = D3D11VPPass(pConvertOutput->pTexture, rSrc, rect, second);
+		if (deferRotation) {
+			m_D3D11VP.SetRotation(static_cast<D3D11_VIDEO_PROCESSOR_ROTATION>(m_iRotation / 90));
+		}
+		pInputTexture = pConvertOutput;
 		rSrc = rect;
-		rotation = 0;
+		rotation = deferRotation ? m_iRotation : 0;
 	}
 	else if (m_PSConvColorData.bEnable) {
-		ConvertColorPass(m_TexConvertOutput.pTexture);
-		pInputTexture = &m_TexConvertOutput;
-		rSrc.SetRect(0, 0, m_TexConvertOutput.desc.Width, m_TexConvertOutput.desc.Height);
+		ConvertColorPass(pConvertOutput->pTexture);
+		pInputTexture = pConvertOutput;
+		rSrc.SetRect(0, 0, pConvertOutput->desc.Width, pConvertOutput->desc.Height);
 	}
 	else {
 		pInputTexture = &m_TexSrcVideo;
 	}
 
+	m_bMaxineVSRUsed = false;
+	m_MaxineVSRInputSize = CSize(0, 0);
+	m_MaxineVSRSize = CSize(0, 0);
+	m_iMaxineResolvedMode = -1;
+	m_strMaxinePipeline.clear();
+	if (canUseMaxineVSR) {
+		ApplyMaxine(pInputTexture, rSrc,
+			CSize(static_cast<int>(m_srcRectWidth), static_cast<int>(m_srcRectHeight)),
+			maxineTargetSize, maxineUpscaleNeeded, false);
+	}
+
+    if (amountVpBaselinePrepared && m_bMaxineAmountPending) {
+        m_MaxineAmountSource = m_TexMaxineAmountVPBaseline;
+        m_MaxineAmountSourceRect = CRect(0, 0, dstRect.Width(), dstRect.Height());
+        m_bMaxineAmountBaselineOriented = true;
+    }
+
 	if (numSteps) {
 		UINT step = 0;
-		Tex2D_t* pTex = m_TexsPostScale.GetFirstTex();
+		Tex2D_t* pTex = pPostScaleTextures->GetFirstTex();
 		ID3D11Texture2D* pRT = pTex->pTexture;
 
 		auto StepSetting = [&]() {
 			step++;
 			pInputTexture = pTex;
 			if (step < numSteps) {
-				pTex = m_TexsPostScale.GetNextTex();
+				pTex = pPostScaleTextures->GetNextTex();
 				pRT = pTex->pTexture;
 			} else {
 				pRT = pRenderTarget;
@@ -3733,8 +5213,8 @@ HRESULT CDX11VideoProcessor::Process(ID3D11Texture2D* pRenderTarget, const CRect
 			m_bVPScalingUseShaders = rSrc.Width() != dstRect.Width() || rSrc.Height() != dstRect.Height();
 		}
 
-		if (rSrc != dstRect || rotation != 0) {
-			hr = ResizeShaderPass(*pInputTexture, pRT, rSrc, dstRect, rotation);
+		if (rSrc != dstRect || rotation != 0 || m_bMaxineAmountPending) {
+			hr = ResizeShaderPass(*pInputTexture, pRT, rSrc, dstRect, rotation, m_bFlip);
 		} else {
 			pTex = pInputTexture; // Hmm
 		}
@@ -3772,6 +5252,11 @@ HRESULT CDX11VideoProcessor::Process(ID3D11Texture2D* pRenderTarget, const CRect
 			}
 		}
 
+		if (SdrEnhanceActive()) {
+			StepSetting();
+			hr = SdrEnhancePass(*pInputTexture, pRT, rect, rifeSourcePreparation);
+		}
+
 		if (m_pPostScaleShaders.size()) {
 			static __int64 counter = 0;
 			static long start = GetTickCount();
@@ -3798,7 +5283,9 @@ HRESULT CDX11VideoProcessor::Process(ID3D11Texture2D* pRenderTarget, const CRect
 		}
 
 		if (m_pPSHalfOUtoInterlace) {
-			DrawSubtitles(pRT);
+			if (!rifeSourcePreparation) {
+				DrawSubtitles(pRT);
+			}
 
 			StepSetting();
 			FLOAT ConstData[] = {
@@ -3821,7 +5308,7 @@ HRESULT CDX11VideoProcessor::Process(ID3D11Texture2D* pRenderTarget, const CRect
 		}
 	}
 	else {
-		hr = ResizeShaderPass(*pInputTexture, pRenderTarget, rSrc, dstRect, rotation);
+		hr = ResizeShaderPass(*pInputTexture, pRenderTarget, rSrc, dstRect, rotation, m_bFlip);
 	}
 
 	DLogIf(FAILED(hr), L"CDX11VideoProcessor::Process() : failed with error {}", HR2Str(hr));
@@ -3833,11 +5320,22 @@ void CDX11VideoProcessor::SetVideoRect(const CRect& videoRect)
 {
 	m_videoRect = videoRect;
 	UpdateRenderRect();
-	UpdateTexures();
+
+	// Fixed Maxine scales do not need texture recreation for presentation-only
+	// zoom changes. Match-output mode intentionally follows the player size.
+	CSize maxineTargetSize;
+	bool maxineUpscaleNeeded = false;
+	if (m_iMaxineScale == MAXINE_SCALE_MatchOutput
+			|| !GetMaxineVSRTargetSize(m_videoRect, maxineTargetSize, maxineUpscaleNeeded)) {
+		UpdateTexures();
+	}
 }
 
 HRESULT CDX11VideoProcessor::SetWindowRect(const CRect& windowRect)
 {
+	if (m_windowRect.Size() != windowRect.Size()) {
+		ResetFrameInterpolation();
+	}
 	m_windowRect = windowRect;
 	UpdateRenderRect();
 
@@ -4217,6 +5715,9 @@ void CDX11VideoProcessor::Configure(const Settings_t& config)
 	bool changeNumTextures       = false;
 	bool changeResizeStats       = false;
 	bool changeSuperRes          = false;
+	bool changeMaxineVSR         = false;
+	bool changeMaxineTextures    = false;
+	bool changeFrameInterpolation = false;
 	bool changeRTXVideoHDR       = false;
 	bool changeLuminanceParams   = false;
 
@@ -4229,6 +5730,9 @@ void CDX11VideoProcessor::Configure(const Settings_t& config)
 	m_bDeintBlend          = config.bDeintBlend;
 
 	// checking what needs to be changed
+	if (!config.bRifeOutputSharpen || config.iRifeMode == RIFE_MODE_Disabled) {
+		m_TexRifeSharpenInput.Release();
+	}
 
 	if (config.iResizeStats != m_iResizeStats) {
 		m_iResizeStats = config.iResizeStats;
@@ -4361,6 +5865,68 @@ void CDX11VideoProcessor::Configure(const Settings_t& config)
 	if (config.iVPSuperRes != m_iVPSuperRes) {
 		m_iVPSuperRes = config.iVPSuperRes;
 		changeSuperRes = true;
+		changeTextures = true;
+	}
+
+	if (config.iMaxineOperation != m_iMaxineOperation
+			|| config.iMaxineSourceMode != m_iMaxineSourceMode
+			|| config.iMaxineQuality != m_iMaxineQuality
+			|| config.iMaxineScale != m_iMaxineScale
+			|| config.iMaxineOversample != m_iMaxineOversample
+			|| config.iMaxineSourceLimit != m_iMaxineSourceLimit
+			|| config.iMaxineDenoise != m_iMaxineDenoise
+			|| config.iMaxineDeblur != m_iMaxineDeblur
+			|| config.iMaxinePipeline != m_iMaxinePipeline
+			|| config.iMaxineGPU != m_iMaxineGPU
+			|| config.iMaxineAutoBitrate != m_iMaxineAutoBitrate) {
+		m_iMaxineOperation = config.iMaxineOperation;
+		m_iMaxineSourceMode = config.iMaxineSourceMode;
+		m_iMaxineQuality = config.iMaxineQuality;
+		m_iMaxineScale = config.iMaxineScale;
+		m_iMaxineOversample = config.iMaxineOversample;
+		m_iMaxineSourceLimit = config.iMaxineSourceLimit;
+		m_iMaxineDenoise = config.iMaxineDenoise;
+		m_iMaxineDeblur = config.iMaxineDeblur;
+		m_iMaxinePipeline = config.iMaxinePipeline;
+		m_iMaxineGPU = config.iMaxineGPU;
+		m_iMaxineAutoBitrate = config.iMaxineAutoBitrate;
+		changeMaxineVSR = true;
+		changeMaxineTextures = true;
+	}
+
+	if (m_iMaxineStrength != 100) {
+		m_iMaxineStrength = 100;
+		// Strength is a dynamic effect parameter; no source/presenter reset or
+		// texture resize is required. Invalidate only optional prepared pixels.
+		m_RifePreparedMaxineKey.Clear();
+	}
+	if (config.iMaxineAmount != m_iMaxineAmount) {
+		const bool wasBypassed = m_iMaxineAmount == 0;
+		m_iMaxineAmount = std::clamp(config.iMaxineAmount, 0, 100);
+		changeMaxineTextures |= wasBypassed != (m_iMaxineAmount == 0);
+		m_RifePreparedMaxineKey.Clear();
+		m_bMaxineAmountPending = false;
+		m_bMaxineAmountBaselineOriented = false;
+		m_MaxineAmountExpectedTexture = nullptr;
+		m_MaxineAmountSource.Release();
+		if (m_iMaxineAmount == 100) {
+			m_TexMaxineAmountEnhanced.Release();
+			m_TexMaxineAmountBaseline.Release();
+			m_TexMaxineAmountVPBaseline.Release();
+		}
+	}
+
+	if (config.iFrameInterpolationMode != m_iFrameInterpolationMode
+			|| config.iFrameInterpolationSourceLimit != m_iFrameInterpolationSourceLimit
+			|| config.iFrameInterpolationMaxOutput != m_iFrameInterpolationMaxOutput
+			|| config.iFrameInterpolationGPU != m_iFrameInterpolationGPU
+			|| config.bFrameInterpolationFallback != m_bFrameInterpolationFallback) {
+		m_iFrameInterpolationMode = config.iFrameInterpolationMode;
+		m_iFrameInterpolationSourceLimit = config.iFrameInterpolationSourceLimit;
+		m_iFrameInterpolationMaxOutput = config.iFrameInterpolationMaxOutput;
+		m_iFrameInterpolationGPU = config.iFrameInterpolationGPU;
+		m_bFrameInterpolationFallback = config.bFrameInterpolationFallback;
+		changeFrameInterpolation = true;
 	}
 
 	if (config.bVPRTXVideoHDR != m_bVPRTXVideoHDR) {
@@ -4374,6 +5940,15 @@ void CDX11VideoProcessor::Configure(const Settings_t& config)
 			changeLuminanceParams = true;
 		}
 	}
+
+	// Strength changes are per-frame constants. Only enabling or disabling the
+	// step changes the post-scale chain, its texture format and dithering.
+	const bool changeSdrEnhance = (config.iSdrEnhanceMode == SDR_ENHANCE_Off) != (m_iSdrEnhanceMode == SDR_ENHANCE_Off);
+	m_iSdrEnhanceMode = config.iSdrEnhanceMode;
+	m_iSdrEnhanceContrast = config.iSdrEnhanceContrast;
+	m_iSdrEnhancePivot = config.iSdrEnhancePivot;
+	m_iSdrEnhanceVibrance = config.iSdrEnhanceVibrance;
+	m_iSdrEnhanceSkinProtection = config.iSdrEnhanceSkinProtection;
 
 	if (!m_pFilter->GetActive()) {
 		return;
@@ -4434,6 +6009,11 @@ void CDX11VideoProcessor::Configure(const Settings_t& config)
 		}
 		UpdateTexures();
 		UpdatePostScaleTexures();
+	} else if (changeMaxineTextures) {
+		// Maxine changes only enhancement/resize resources. Reinitializing the
+		// source VP here discards its current input and deinterlacing history;
+		// a paused redraw cannot replace that input until another sample arrives.
+		UpdateTexures();
 	}
 
 	if (changeConvertShader) {
@@ -4455,6 +6035,11 @@ void CDX11VideoProcessor::Configure(const Settings_t& config)
 		SetShaderLuminanceParams();
 	}
 
+	if (changeSdrEnhance) {
+		UpdateSdrEnhanceShader();
+		changeNumTextures = true;
+	}
+
 	if (changeNumTextures) {
 		UpdatePostScaleTexures();
 	}
@@ -4464,8 +6049,14 @@ void CDX11VideoProcessor::Configure(const Settings_t& config)
 		UpdateStatsByDisplay();
 	}
 
-	if (changeSuperRes) {
-		auto superRes = (m_bVPScaling && (m_srcParams.CDepth == 8 || !m_bACMEnabled)) ? m_iVPSuperRes : SUPERRES_Disable;
+	if (changeFrameInterpolation) {
+		ResetFrameInterpolation();
+	}
+
+	if (changeSuperRes || changeMaxineVSR) {
+		// Keep RTX VSR configured, but suppress it while Maxine is selected.
+		auto superRes = (m_bVPScaling && m_iMaxineOperation == MAXINE_OPERATION_Disabled)
+			? m_iVPSuperRes : SUPERRES_Disable;
 		m_bVPUseSuperRes = (m_D3D11VP.SetSuperRes(superRes) == S_OK);
 	}
 
@@ -4496,6 +6087,8 @@ void CDX11VideoProcessor::SetStereo3dTransform(int value)
 
 void CDX11VideoProcessor::Flush()
 {
+	ResetFrameInterpolation();
+
 	if (m_D3D11VP.IsReady()) {
 		m_D3D11VP.ResetFrameOrder();
 	}
@@ -4641,7 +6234,7 @@ void CDX11VideoProcessor::UpdateStatsStatic()
 	}
 
 	if (m_srcParams.cformat) {
-		m_strStatsHeader = std::format(L"MPC VR {}, Direct3D 11, Windows {}", _CRT_WIDE(VERSION_STR), GetWindowsVersion());
+		m_strStatsHeader = std::format(L"MPC VR {}, Direct3D 11, Windows {}", _CRT_WIDE(VERSION_DISPLAY), GetWindowsVersion());
 
 		UpdateStatsInputFmt();
 
@@ -4804,7 +6397,7 @@ HRESULT CDX11VideoProcessor::DrawStats(ID3D11Texture2D* pRenderTarget)
 	}
 
 	std::wstring str;
-	str.reserve(700);
+	str.reserve(900);
 	str.assign(m_strStatsHeader);
 	str.append(m_strStatsDispInfo);
 	str += std::format(L"\nGraph. Adapter: {}", m_strAdapterDescription);
@@ -4831,12 +6424,20 @@ HRESULT CDX11VideoProcessor::DrawStats(ID3D11Texture2D* pRenderTarget)
 		str += std::format(L"\nScaling       : {}x{} -> {}x{}", m_srcRectWidth, m_srcRectHeight, dstW, dstH);
 	}
 	if (m_srcRectWidth != dstW || m_srcRectHeight != dstH) {
-		if (m_D3D11VP.IsReady() && m_bVPScaling && !m_bVPScalingUseShaders) {
+		if (m_bMaxineVSRUsed) {
+			str.append(L" NVIDIA Maxine VSR");
+		}
+		else if (m_bRifeUpscaleUsed) {
+			str.append(L" D3D11 (RTX VSR requested)");
+		}
+		else if (m_D3D11VP.IsReady() && m_bVPScaling && !m_bVPScalingUseShaders) {
 			str.append(L" D3D11");
 			if (m_bVPUseSuperRes && m_srcRectWidth < dstW && m_srcRectHeight < dstH) {
-				str.append(L" SuperResolution*");
+				str.append(m_VendorId == PCIV_NVIDIA
+					? L" (RTX VSR requested)" : L" (SuperResolution requested)");
 			}
-		} else {
+		}
+		else {
 			str += L' ';
 			if (m_strShaderX) {
 				str.append(m_strShaderX);
@@ -4844,10 +6445,141 @@ HRESULT CDX11VideoProcessor::DrawStats(ID3D11Texture2D* pRenderTarget)
 					str += L'/';
 					str.append(m_strShaderY);
 				}
-			} else if (m_strShaderY) {
+			}
+			else if (m_strShaderY) {
 				str.append(m_strShaderY);
 			}
 		}
+	}
+	if (!m_strRifeUpscaleStatus.empty()) {
+		str += L"\nRTX VSR       : " + m_strRifeUpscaleStatus;
+	}
+	if (m_bMaxineVSRUsed) {
+		const bool ranVSR = m_iMaxineResolvedMode >= 0;
+		const bool ranDenoise = m_strMaxinePipeline.find(L"Denoise") != std::wstring::npos;
+		const bool ranDeblur = m_strMaxinePipeline.find(L"Deblur") != std::wstring::npos;
+		const double vsrMs = ranVSR ? m_MaxineVSR.GetLastProcessTimeMs() : 0.0;
+		const double denoiseMs = ranDenoise ? m_MaxineDenoise.GetLastProcessTimeMs() : 0.0;
+		const double deblurMs = ranDeblur ? m_MaxineDeblur.GetLastProcessTimeMs() : 0.0;
+		const double totalMs = vsrMs + denoiseMs + deblurMs;
+		const std::wstring gpuLabel = m_iMaxineGPU == MAXINE_GPU_Auto
+			? std::wstring(L"Auto")
+			: std::to_wstring(m_iMaxineGPU);
+		str += std::format(L"\nMaxine       : {}, {}x{} -> {}x{}",
+			MaxineOperationToString(m_iMaxineOperation),
+			m_MaxineVSRInputSize.cx, m_MaxineVSRInputSize.cy, m_MaxineVSRSize.cx, m_MaxineVSRSize.cy);
+		if (ranVSR) {
+			str += std::format(L", {}", MaxineModeToString(m_iMaxineResolvedMode));
+		}
+		if (m_iMaxineOperation == MAXINE_OPERATION_Upscale
+				&& m_iMaxineSourceMode != MAXINE_SOURCE_Bicubic) {
+			str += std::format(L", AI amount {}%", m_iMaxineAmount);
+		}
+		if (m_pFilter->m_Sets.bDetailedStats) {
+			str += std::format(L"\nMaxine pipe  : {} ({:.2f} ms total, VSR {:.2f}, DN {:.2f}, DB {:.2f})",
+				m_strMaxinePipeline, totalMs, vsrMs, denoiseMs, deblurMs);
+			const auto& timingEffect = ranVSR ? m_MaxineVSR : ranDenoise ? m_MaxineDenoise : m_MaxineDeblur;
+			str += std::format(L"\nMaxine GPU   : {}", timingEffect.GetGpuTimingDiagnostics());
+			str += std::format(L"\nMaxine sync  : {}, {}",
+				MaxinePlaybackInputWait ? L"every frame" : L"paused only",
+				timingEffect.GetGraphicsInputWaitDiagnostics());
+			str += std::format(L"\nMaxine config: quality {}, denoise {}, deblur {}, GPU {}",
+				m_iMaxineResolvedMode == MaxineStreamingMedium ? L"Streaming Medium"
+				: m_iMaxineResolvedMode == MaxineStreamingUltra ? L"Streaming Ultra"
+				: MaxineQualityToString(m_iMaxineQuality), MaxineFilterToString(m_iMaxineDenoise),
+				MaxineFilterToString(m_iMaxineDeblur), gpuLabel);
+			if (m_iMaxineScale == MAXINE_SCALE_MatchOutput) {
+				str += std::format(L", output oversampling {}", MaxineOversampleToString(m_iMaxineOversample));
+				if (m_bMaxineOversampleClamped) {
+					str.append(L" (clamped to 4x source limit)");
+				}
+			}
+			if (m_dwSourceBitRate) {
+				str += std::format(L", source {:.1f} Mbps", m_dwSourceBitRate / 1000000.0);
+			}
+			if (!m_strMaxineRuntimeInfo.empty()) {
+				str += std::format(L"\nMaxine runtime: {}", m_strMaxineRuntimeInfo);
+			}
+		} else {
+			if (ranDenoise || ranDeblur) {
+				str += std::format(L"\nMaxine filters: denoise {}, deblur {}",
+					MaxineFilterToString(m_iMaxineDenoise), MaxineFilterToString(m_iMaxineDeblur));
+			}
+			if (m_iMaxineOversample != MAXINE_OVERSAMPLE_Off && m_iMaxineScale == MAXINE_SCALE_MatchOutput) {
+				str += std::format(L"\nMaxine sample : {}{}", MaxineOversampleToString(m_iMaxineOversample),
+					m_bMaxineOversampleClamped ? L" (clamped to 4x source limit)" : L"");
+			}
+		}
+	}
+	else if (m_iMaxineOperation != MAXINE_OPERATION_Disabled) {
+		str += std::format(L"\nMaxine       : not used ({})", m_strMaxineVSRStatus);
+	}
+	if (m_iSdrEnhanceMode != SDR_ENHANCE_Off) {
+		if (SdrEnhanceActive()) {
+			str += std::format(L"\nSDR enhance  : {}, contrast {}%, vibrance {}%, {}x{} {}",
+				m_iSdrEnhanceMode == SDR_ENHANCE_Split ? L"A/B split" : L"on",
+				m_iSdrEnhanceContrast, m_iSdrEnhanceVibrance, m_SdrEnhanceSize.cx, m_SdrEnhanceSize.cy,
+				m_bSdrEnhanceBeforeInterpolation ? L"before interpolation" : L"per frame");
+			if (m_SdrEnhanceTimer.HasSample()) {
+				str += std::format(L", GPU {:.3f} ms", m_SdrEnhanceTimer.AverageMs());
+			}
+		} else {
+			str += L"\nSDR enhance  : inactive (HDR source or RTX Video HDR)";
+		}
+	}
+
+	if (m_iFrameInterpolationMode != FRUC_MODE_Disabled) {
+		str += std::format(L"\nFrame interp : {}", m_strFrameInterpolationStatus);
+		const auto& runtimeInfo = m_FrameInterpolation.GetRuntimeInfo();
+		if (!runtimeInfo.empty()) {
+			str += std::format(L"\nFRUC runtime : {}", runtimeInfo);
+		}
+	}
+	if (m_pFilter->m_Sets.iRifeMode != RIFE_MODE_Disabled && m_pFilter->m_RifePipeline) {
+		if (m_bRifeOutputSharpenApplied) {
+			str += L"\nRIFE sharpen : Light (after resize)";
+		}
+		const bool detailed = m_pFilter->m_Sets.bDetailedStats;
+		const auto rifeDiagnostics = m_pFilter->m_RifePipeline->GetDiagnostics(detailed);
+		if (!rifeDiagnostics.empty()) {
+			str += std::format(L"\n{} {}", L"RIFE          :", rifeDiagnostics);
+		}
+		const CSize rifeContentSize = GetRifeContentSize();
+		const UINT rifeAlignment = m_pFilter->m_Sets.iRifeModel == RIFE_MODEL_425_LITE
+			? 128u : 32u;
+		const CSize rifeFrameSize = GetRifeFrameSize(rifeAlignment);
+		if (rifeFrameSize.cx > 0 && rifeFrameSize.cy > 0) {
+			const CSize sourceSize = GetRifeSourceContentSize();
+			const int resolution = m_pFilter->m_Sets.iRifeProcessingResolution;
+			const wchar_t* mode = resolution == RIFE_RESOLUTION_Display ? L"display"
+				: resolution == RIFE_RESOLUTION_Limit ? L"limit" : L"source";
+			str += std::format(L"\nRIFE input   : {}x{} -> {}x{} (padded {}x{}, {}, {})",
+				sourceSize.cx, sourceSize.cy, rifeContentSize.cx, rifeContentSize.cy,
+				rifeFrameSize.cx, rifeFrameSize.cy, mode,
+				GetRifeSurfaceFormat() == DXGI_FORMAT_R16G16B16A16_FLOAT ? L"16F" : L"8-bit");
+		}
+		const UINT failureStage = m_RifeD3DFailureStage.load(std::memory_order_acquire);
+		if (failureStage != RIFE_D3D_FAILURE_NONE && failureStage != UINT_MAX) {
+			const HRESULT failureHr = static_cast<HRESULT>(m_RifeD3DFailureHr.load(std::memory_order_relaxed));
+			const HRESULT removedReason = static_cast<HRESULT>(m_RifeDeviceRemovedReason.load(std::memory_order_relaxed));
+			str += std::format(L"\nRIFE D3D11 : {} failed {}, removed-reason {}",
+				RifeD3DFailureStageName(failureStage), HR2Str(failureHr), HR2Str(removedReason));
+		}
+		const auto late = m_pFilter->m_FrameInterpolationPresenterLateTiming.GetSummary();
+		str += std::format(L"\nRIFE present  : late {:.2f} avg/{:.2f} p95 ms, stale-drop {}",
+			late.averageMs, late.p95Ms,
+			m_pFilter->m_FrameInterpolationPresenterStaleDrops.load(std::memory_order_relaxed));
+		if (detailed) {
+			const auto render = m_pFilter->m_FrameInterpolationPresenterRenderTiming.GetSummary();
+			str += std::format(L"\nRIFE render   : {:.2f} avg/{:.2f} p95 ms, queue {}",
+				render.averageMs, render.p95Ms,
+				m_pFilter->m_FrameInterpolationPresenterDepth.load(std::memory_order_relaxed));
+			const auto preparation = m_pFilter->m_FrameInterpolationPresenterPreparationTiming.GetSummary();
+			if (preparation.count) {
+				str += std::format(L", prepare {:.2f}/{:.2f} ms", preparation.averageMs, preparation.p95Ms);
+			}
+		}
+
 	}
 
 	if (m_strCorrection || m_pPostScaleShaders.size() || m_bDitherUsed) {
@@ -4872,6 +6604,33 @@ HRESULT CDX11VideoProcessor::DrawStats(ID3D11Texture2D* pRenderTarget)
 		str += std::format(L"\nHDR measured  : frame peak {:.0f}, used {:.0f} nits", m_fHdrMeasuredPeakNits, usedNits);
 	}
 	str.append(m_strStatsPresent);
+	if (m_pFilter->m_Sets.bDetailedStats && m_pDXGISwapChain1) {
+		DXGI_SWAP_CHAIN_DESC1 swapchainDesc = {};
+		if (SUCCEEDED(m_pDXGISwapChain1->GetDesc1(&swapchainDesc))) {
+			const int presentationMode = m_DxgiPresentationMode.load(std::memory_order_relaxed);
+			const wchar_t* presentationModeName = L"unavailable";
+			switch (presentationMode) {
+			case DXGI_FRAME_PRESENTATION_MODE_COMPOSED:
+				presentationModeName = L"Composed";
+				break;
+			case DXGI_FRAME_PRESENTATION_MODE_OVERLAY:
+				presentationModeName = L"Overlay";
+				break;
+			case DXGI_FRAME_PRESENTATION_MODE_NONE:
+				presentationModeName = L"None";
+				break;
+			case DXGI_FRAME_PRESENTATION_MODE_COMPOSITION_FAILURE:
+				presentationModeName = L"Composition failure";
+				break;
+			}
+
+			const auto presentRoll = m_DxgiPresentCallTiming.GetSummary();
+			str += std::format(
+				L"\nDXGI present  : {}, {:.2f} avg/{:.2f} p95 ms, {}x{}, buffers {}",
+				presentationModeName, presentRoll.averageMs, presentRoll.p95Ms,
+				swapchainDesc.Width, swapchainDesc.Height, swapchainDesc.BufferCount);
+		}
+	}
 
 	str += std::format(L"\nFrames        : {:5}, skipped: {}/{}, failed: {}",
 		m_pFilter->m_FrameStats.GetFrames(), m_pFilter->m_DrawStats.m_dropped, m_RenderStats.dropped2, m_RenderStats.failed);

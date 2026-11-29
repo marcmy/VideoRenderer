@@ -1,0 +1,247 @@
+{
+  "schemaVersion": 1,
+  "repository": "marcmy/VideoRenderer-Dependencies",
+  "components": {
+    "rife-runtime": {
+      "releaseTag": "mpcvr-deps-rife-runtime-ceea2fb98113c882",
+      "manifestSha256": "2982ebc91ed0bf75e0533b7a34f246290dd7444ca6e85d4c84e7e14b345aefcf",
+      "manifestUrl": "https://github.com/marcmy/VideoRenderer-Dependencies/releases/download/mpcvr-deps-rife-runtime-ceea2fb98113c882/rife-runtime.json",
+      "manifest": {
+        "component": "rife-runtime",
+        "recipeVersion": 1,
+        "buildRecipe": {
+          "Download pinned CUDA 13.5.0 build components": "shell: pwsh\n        run: |\n          $ErrorActionPreference = 'Stop'\n          New-Item -ItemType Directory -Force -Path $env:CUDA_ROOT | Out-Null\n          New-Item -ItemType Directory -Force -Path $env:NVIDIA_DOWNLOAD_CACHE | Out-Null\n\n          function Add-CudaArchive([string]$name, [string]$relativePath, [string]$sha256) {\n              $zip = Join-Path $env:NVIDIA_DOWNLOAD_CACHE \"$name.zip\"\n              $extract = Join-Path $env:RUNNER_TEMP \"$name-extract\"\n              $url = \"https://developer.download.nvidia.com/compute/cuda/redist/$relativePath\"\n              if (-not (Test-Path -LiteralPath $zip -PathType Leaf)) {\n                  Write-Host \"Downloading $url\"\n                  & curl.exe --fail --location --retry 3 --output $zip $url\n                  if ($LASTEXITCODE -ne 0) { throw \"curl failed for $name\" }\n              }\n              else {\n                  Write-Host \"Using cached $name archive\"\n              }\n\n              $actual = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLowerInvariant()\n              if ($actual -ne $sha256) {\n                  Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue\n                  throw \"$name SHA-256 mismatch: $actual\"\n              }\n\n              Remove-Item -Recurse -Force $extract -ErrorAction SilentlyContinue\n              Expand-Archive -Path $zip -DestinationPath $extract\n              $root = Get-ChildItem -Path $extract -Directory | Select-Object -First 1\n              if (-not $root) { throw \"$name archive did not contain a root directory\" }\n              Copy-Item -Path (Join-Path $root.FullName '*') -Destination $env:CUDA_ROOT -Recurse -Force\n          }\n\n          Add-CudaArchive 'cuda_nvcc' `\n            'cuda_nvcc/windows-x86_64/cuda_nvcc-windows-x86_64-13.5.37-archive.zip' `\n            'daf9ea2304917ea6426be5fbe0e86c34cccc07c4f593cbc9070da54a8f7f4b27'\n          Add-CudaArchive 'cuda_crt' `\n            'cuda_crt/windows-x86_64/cuda_crt-windows-x86_64-13.5.37-archive.zip' `\n            'acf9730a9731f08fab5719684ed3e64f16cb592571c700bfa342fe32d3ca2047'\n          Add-CudaArchive 'libnvvm' `\n            'libnvvm/windows-x86_64/libnvvm-windows-x86_64-13.5.37-archive.zip' `\n            '0cb16fa041acd156b3654b66f182f65373a4ebfd4c2353ce7303f4d1b1eb88b2'\n          Add-CudaArchive 'cuda_cudart' `\n            'cuda_cudart/windows-x86_64/cuda_cudart-windows-x86_64-13.5.37-archive.zip' `\n            'ef9747b13bd2c2c199a5f2756b56c94d0b5acf04556ce95ef4649122ee9b752a'\n          Add-CudaArchive 'cuda_cccl' `\n            'cccl/windows-x86_64/cccl-windows-x86_64-13.3.5.0.6-archive.zip' `\n            '33b31a28db58aff9bd0a60a53e8424086b65da0684dade8f3c81ff2ff6f6a563'\n\n          $nvcc = Join-Path $env:CUDA_ROOT 'bin\\nvcc.exe'\n          if (-not (Test-Path $nvcc)) { throw \"nvcc not found at $nvcc\" }\n          & $nvcc --version\n          \"CUDAToolkit_ROOT=$env:CUDA_ROOT\" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8\n          \"$env:CUDA_ROOT\\bin\" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8",
+          "Download TensorRT 11.5.0.63 for CUDA 13.5": "shell: pwsh\n        run: |\n          $ErrorActionPreference = 'Stop'\n          New-Item -ItemType Directory -Force -Path $env:NVIDIA_DOWNLOAD_CACHE | Out-Null\n          $url = 'https://developer.nvidia.com/downloads/compute/machine-learning/tensorrt/11.5.0/zip/TensorRT-Enterprise-11.5.0.63-Windows-amd64-cuda-13.5-Release-external.zip'\n          if (-not (Test-Path -LiteralPath $env:TENSORRT_ARCHIVE -PathType Leaf)) {\n              & curl.exe --fail --location --retry 3 --output $env:TENSORRT_ARCHIVE $url\n              if ($LASTEXITCODE -ne 0) { throw 'TensorRT download failed' }\n          }\n          else {\n              Write-Host 'Using cached TensorRT archive'\n          }\n\n          $actual = (Get-FileHash -Algorithm SHA256 $env:TENSORRT_ARCHIVE).Hash.ToLowerInvariant()\n          if ($actual -ne $env:TENSORRT_EXPECTED_SHA256) {\n              Remove-Item -LiteralPath $env:TENSORRT_ARCHIVE -Force -ErrorAction SilentlyContinue\n              throw \"TensorRT SHA-256 mismatch: $actual\"\n          }\n\n          Remove-Item -Recurse -Force $env:TENSORRT_EXTRACT -ErrorAction SilentlyContinue\n          Expand-Archive -Path $env:TENSORRT_ARCHIVE -DestinationPath $env:TENSORRT_EXTRACT\n          $root = Get-ChildItem -Path $env:TENSORRT_EXTRACT -Directory | Where-Object Name -Like 'TensorRT-*' | Select-Object -First 1\n          if (-not $root) { throw 'TensorRT root directory was not found after extraction' }\n          \"TENSORRT_ROOT=$($root.FullName)\" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8\n          \"TENSORRT_DOWNLOAD_SHA256=$actual\" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8\n          Get-ChildItem (Join-Path $root.FullName 'bin') -Filter 'nvinfer*.dll' | Select-Object -First 8 -ExpandProperty Name",
+          "Configure and build runtime": "shell: pwsh\n        run: |\n          $ErrorActionPreference = 'Stop'\n          $vs = $env:VS_INSTALL\n          Import-Module (Join-Path $vs 'Common7\\Tools\\Microsoft.VisualStudio.DevShell.dll')\n          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'\n\n          cmake -S tools/RifeTensorRTRuntime -B $env:BUILD_DIR -G Ninja `\n            -DCMAKE_BUILD_TYPE=Release `\n            \"-DCMAKE_CUDA_COMPILER=$env:CUDA_ROOT\\bin\\nvcc.exe\" `\n            \"-DCUDAToolkit_ROOT=$env:CUDA_ROOT\" `\n            \"-DTENSORRT_ROOT=$env:TENSORRT_ROOT\"\n          if ($LASTEXITCODE -ne 0) { throw 'CMake configure failed' }\n\n          cmake --build $env:BUILD_DIR --parallel\n          if ($LASTEXITCODE -ne 0) { throw 'RIFE runtime build failed' }",
+          "pins": [
+            "      CUDA_COMPILER_VERSION: 13.5.37",
+            "      CUDA_LICENSE_SHA256: e2c71babfd18a8e69542dd7e9ca018f9caa438094001a58e6bc4d8c999bf0d07",
+            "      CUDA_RUNTIME_VERSION: 13.5.37",
+            "      CUDA_VERSION: 13.5.0",
+            "      TENSORRT_EXPECTED_SHA256: 802faa3ca9ca15715b41b5057b8c85a906a26515f64eed410b596b376e2fa9da",
+            "      TENSORRT_SLA_SHA256: eea91074c3bb4db31015e9c4bece1a1ff7db3ca59bdc3ad0d5b3c344aeb5cba4",
+            "      TENSORRT_VERSION: 11.5.0.63"
+          ]
+        },
+        "toolchain": {
+          "cuda": "13.5.0",
+          "tensorrt": "11.5.0.63",
+          "architectures": [
+            "sm75",
+            "sm86",
+            "sm89",
+            "sm120"
+          ]
+        },
+        "inputs": {
+          "Source/RifeCudaOutputApi.h": "5c416bee77c61f01e587074418ceb8a8e38631c7",
+          "Source/RifeRuntimeApi.h": "a54d46ffe22c3245f4fb44593dc90b3f3b191b76",
+          "tools/RifeTensorRTRuntime/CMakeLists.txt": "1eee12161fb41168e50537a730bde0ed2ae9e996",
+          "tools/RifeTensorRTRuntime/D3D11InteropLock.h": "4e81bae03303b2123ad629086b89ff19a147fdd9",
+          "tools/RifeTensorRTRuntime/EngineCacheFile.h": "c0c6e988d5ea7707ad01cbda1683ea631dcbcd6f",
+          "tools/RifeTensorRTRuntime/EngineProfile.h": "4f96784e4f8010d0fb8f8e4181947e51fab8029b",
+          "tools/RifeTensorRTRuntime/FeatureReuseEngine.h": "dc1f11098e04b96727596d5e0cfbdd25412eea36",
+          "tools/RifeTensorRTRuntime/PackedInputReuse.h": "ea7c71c7fcf4562c428b7d7857137b2d8ae252a4",
+          "tools/RifeTensorRTRuntime/RifeInputTimestep.h": "b99d8ef851ebab01a6bac3bf39a1464c774db37f",
+          "tools/RifeTensorRTRuntime/RifeKernels.cu": "6d271f8774325b7d71f160d540a00021bea00dba",
+          "tools/RifeTensorRTRuntime/RifeKernels.h": "6177ecad41b0b0ea11f3255bda1c8790b5c9dc82",
+          "tools/RifeTensorRTRuntime/RifeRequestCompatibility.h": "e78c2a1a3d924fd8e21d3a1f32d9fdaacba21a65",
+          "tools/RifeTensorRTRuntime/RifeTensorRTRuntime.cpp": "e64e867f71dad78dc8fda3e1c30dcf6e0d9b17b5",
+          "tools/RifeTensorRTRuntime/RifeWarpPlugin.cu": "6a975d82a01fa43f3630b06a06617985da19ec43",
+          "tools/RifeTensorRTRuntime/RifeWarpPlugin.h": "f06ec00009e83711bcbd3dac2f7ec64bcc621390",
+          "tools/RifeTensorRTRuntime/RuntimeCreation.h": "0e47a5682445cf2b52755eb02b0e385834ce790d"
+        },
+        "sourceFingerprint": "ceea2fb98113c88206221cfab8dd0dbee5d43a5cff684e1a456e07b89c0b2455",
+        "releaseTag": "mpcvr-deps-rife-runtime-ceea2fb98113c882",
+        "schemaVersion": 1,
+        "sourceRepository": "marcmy/VideoRenderer",
+        "sourceCommit": "2e32cecc0920d157105d19da10b26c56c2d3d1f0",
+        "provenance": {
+          "operation": "validated dependency build",
+          "repackaged": true
+        },
+        "compatibility": {
+          "platform": "windows-x64",
+          "gpuVendor": "NVIDIA",
+          "runtimeAbi": 2,
+          "architectures": [
+            "sm75",
+            "sm86",
+            "sm89",
+            "sm120"
+          ]
+        },
+        "files": {
+          "MPCVR-RIFE-Runtime.zip": {
+            "sha256": "363fc2cafb241fd8d2eac96c6852303a47c2bf0453337a5f501a9d0d665e2f31",
+            "bytes": 961162,
+            "url": "https://github.com/marcmy/VideoRenderer-Dependencies/releases/download/mpcvr-deps-rife-runtime-ceea2fb98113c882/MPCVR-RIFE-Runtime.zip"
+          },
+          "MPCVR-RIFE-Libraries.zip": {
+            "sha256": "585aa136ab4addc7fa5c818600e83fda8302f363407cb1dd598f0f86226f9ef3",
+            "bytes": 423978385,
+            "url": "https://github.com/marcmy/VideoRenderer-Dependencies/releases/download/mpcvr-deps-rife-runtime-ceea2fb98113c882/MPCVR-RIFE-Libraries.zip"
+          },
+          "runtime-manifest.json": {
+            "sha256": "d0b532f1b2ee03f213d55a12b2316ff3c24e8976a3f77d8882caff00b8fd89db",
+            "bytes": 725,
+            "url": "https://github.com/marcmy/VideoRenderer-Dependencies/releases/download/mpcvr-deps-rife-runtime-ceea2fb98113c882/runtime-manifest.json"
+          },
+          "SHA256SUMS.txt": {
+            "sha256": "58d8d57add1f52376c09952412e30e94d484c12fb1b9575bcfd29e48f95015a4",
+            "bytes": 531,
+            "url": "https://github.com/marcmy/VideoRenderer-Dependencies/releases/download/mpcvr-deps-rife-runtime-ceea2fb98113c882/SHA256SUMS.txt"
+          },
+          "MPCVR-RIFE-sm75.zip": {
+            "sha256": "9df99ca8580e7ad83bf4abc9bc0ef5c3dd08f0a715ca1502d05e9a70f2977b23",
+            "bytes": 95517729,
+            "url": "https://github.com/marcmy/VideoRenderer-Dependencies/releases/download/mpcvr-deps-rife-runtime-ceea2fb98113c882/MPCVR-RIFE-sm75.zip"
+          },
+          "MPCVR-RIFE-sm86.zip": {
+            "sha256": "14a2606637d319aa052c2a24df0fb78459fdfe4e994a4adfc854a120a628cc3e",
+            "bytes": 154864677,
+            "url": "https://github.com/marcmy/VideoRenderer-Dependencies/releases/download/mpcvr-deps-rife-runtime-ceea2fb98113c882/MPCVR-RIFE-sm86.zip"
+          },
+          "MPCVR-RIFE-sm89.zip": {
+            "sha256": "efddc8e51c59f91cafb912a4f556fa5752cbb788c942549eee5564a53076f915",
+            "bytes": 163581490,
+            "url": "https://github.com/marcmy/VideoRenderer-Dependencies/releases/download/mpcvr-deps-rife-runtime-ceea2fb98113c882/MPCVR-RIFE-sm89.zip"
+          },
+          "MPCVR-RIFE-sm120.zip": {
+            "sha256": "0615a13942f89b87d2015acf7b343ec7e2d271ac8d3f480e868d364ec70fda7a",
+            "bytes": 240130601,
+            "url": "https://github.com/marcmy/VideoRenderer-Dependencies/releases/download/mpcvr-deps-rife-runtime-ceea2fb98113c882/MPCVR-RIFE-sm120.zip"
+          },
+          "TensorRT-SLA.html": {
+            "sha256": "eea91074c3bb4db31015e9c4bece1a1ff7db3ca59bdc3ad0d5b3c344aeb5cba4",
+            "bytes": 60634,
+            "url": "https://github.com/marcmy/VideoRenderer-Dependencies/releases/download/mpcvr-deps-rife-runtime-19735f6f657da67e/TensorRT-SLA.html"
+          },
+          "CUDA-LICENSE.txt": {
+            "sha256": "e2c71babfd18a8e69542dd7e9ca018f9caa438094001a58e6bc4d8c999bf0d07",
+            "bytes": 63021,
+            "url": "https://github.com/marcmy/VideoRenderer-Dependencies/releases/download/mpcvr-deps-rife-runtime-19735f6f657da67e/CUDA-LICENSE.txt"
+          }
+        }
+      }
+    },
+    "rife-models": {
+      "releaseTag": "mpcvr-deps-rife-models-e55a4d4a2a29e5e6",
+      "manifestSha256": "d01bb1d69896a4269acd1157517eac53f63ad5692d69f66bdb478cb5c9d0441e",
+      "manifestUrl": "https://github.com/marcmy/VideoRenderer-Dependencies/releases/download/mpcvr-deps-rife-models-e55a4d4a2a29e5e6/rife-models.json",
+      "manifest": {
+        "component": "rife-models",
+        "recipeVersion": 1,
+        "buildRecipe": {
+          "Install model preparation dependencies": "run: python -m pip install --upgrade \"nvidia-modelopt[onnx]\" py7zr",
+          "Download and verify pinned RIFE sources and license": "shell: bash\n        run: |\n          set -euo pipefail\n          mkdir -p _rife-model/output/LICENSES\n\n          curl --fail --location --retry 3 \\\n            --output _rife-model/rife_v8.7z \\\n            https://github.com/AmusementClub/vs-mlrt/releases/download/model-20220923/rife_v8.7z\n          echo \"$RIFE_LEGACY_SOURCE_SHA256  _rife-model/rife_v8.7z\" | sha256sum --check --strict\n          test \"$(stat -c%s _rife-model/rife_v8.7z)\" = \"$RIFE_LEGACY_SOURCE_BYTES\"\n\n          curl --fail --location --retry 3 \\\n            --output _rife-model/rife_v4.15_lite.7z \\\n            https://github.com/AmusementClub/vs-mlrt/releases/download/external-models/rife_v4.15_lite.7z\n          echo \"$RIFE_415_LITE_SOURCE_SHA256  _rife-model/rife_v4.15_lite.7z\" | sha256sum --check --strict\n          test \"$(stat -c%s _rife-model/rife_v4.15_lite.7z)\" = \"$RIFE_415_LITE_SOURCE_BYTES\"\n\n          curl --fail --location --retry 3 \\\n            --output _rife-model/rife_v4.25_lite.7z \\\n            https://github.com/AmusementClub/vs-mlrt/releases/download/external-models/rife_v4.25_lite.7z\n          echo \"$RIFE_425_LITE_SOURCE_SHA256  _rife-model/rife_v4.25_lite.7z\" | sha256sum --check --strict\n          test \"$(stat -c%s _rife-model/rife_v4.25_lite.7z)\" = \"$RIFE_425_LITE_SOURCE_BYTES\"\n\n          curl --fail --location --retry 3 \\\n            --output _rife-model/output/LICENSES/RIFE-model-license.txt \\\n            \"https://raw.githubusercontent.com/hzwer/Practical-RIFE/$RIFE_LICENSE_COMMIT/LICENSE\"\n          echo \"$RIFE_LICENSE_SHA256  _rife-model/output/LICENSES/RIFE-model-license.txt\" | sha256sum --check --strict",
+          "Convert RIFE variants to mixed FP16": "shell: bash\n        run: |\n          set -euo pipefail\n          python tools/RifeTensorRTRuntime/prepare_model.py \\\n            --model 4.4 _rife-model/rife_v8.7z _rife-model/output/rife_v4.4.onnx\n          python tools/RifeTensorRTRuntime/prepare_model.py \\\n            --model 4.6 _rife-model/rife_v8.7z _rife-model/output/rife_v4.6.onnx\n          python tools/RifeTensorRTRuntime/prepare_model.py \\\n            --model 4.15-lite _rife-model/rife_v4.15_lite.7z _rife-model/output/rife_v4.15_lite.onnx\n          python tools/RifeTensorRTRuntime/prepare_model.py \\\n            --model 4.25-lite _rife-model/rife_v4.25_lite.7z _rife-model/output/rife_v4.25_lite.onnx\n          python tools/RifeTensorRTRuntime/prepare_model.py \\\n            --write-manifest _rife-model/output \\\n            --source-archive 4.4=_rife-model/rife_v8.7z \\\n            --source-archive 4.6=_rife-model/rife_v8.7z \\\n            --source-archive 4.15-lite=_rife-model/rife_v4.15_lite.7z \\\n            --source-archive 4.25-lite=_rife-model/rife_v4.25_lite.7z",
+          "Prepare and verify reusable encoder stages": "run: |\n          python -m pip install onnxruntime\n          python tools/RifeTensorRTRuntime/prepare_feature_models.py --models _rife-model/output --output _rife-model/output --verify",
+          "pins": [
+            "      RIFE_415_LITE_SOURCE_BYTES: 9710109",
+            "      RIFE_415_LITE_SOURCE_RELEASE: external-models",
+            "      RIFE_415_LITE_SOURCE_SHA256: 9c894bccb7dbd5bd0ff9d99616360285628230de81374181b97a69124f73d1a9",
+            "      RIFE_425_LITE_SOURCE_BYTES: 20936472",
+            "      RIFE_425_LITE_SOURCE_RELEASE: external-models",
+            "      RIFE_425_LITE_SOURCE_SHA256: 7d53e29fff5e67345b19f4ce97dfd1e34b490eedc752df2236904fda1a13842c",
+            "      RIFE_LEGACY_SOURCE_BYTES: 195245748",
+            "      RIFE_LEGACY_SOURCE_RELEASE: model-20220923",
+            "      RIFE_LEGACY_SOURCE_SHA256: 1a18614e72164c61d60861199fc8be6b0003110f747646b3dafb9acd632f6ef7",
+            "      RIFE_LICENSE_COMMIT: bbfd2ea90910789a860ea3e2b32a240cd577b75e",
+            "      RIFE_LICENSE_SHA256: 7932fb49341512b959b1744a6d9cbb39e5a1ec89da438a34d0454d5d8df9fecd"
+          ]
+        },
+        "toolchain": {},
+        "inputs": {
+          "tools/RifeRuntimeInstaller/model-manifest.schema.json": "653a84a4482bcaa364a8f4839870833c8530e5b3",
+          "tools/RifeTensorRTRuntime/prepare_feature_models.py": "befd1b6b8f88141059795e55f79511e1010254dd",
+          "tools/RifeTensorRTRuntime/prepare_model.py": "472b7cfec04edaf71d5c17e2adba33928d2cfbea"
+        },
+        "sourceFingerprint": "e55a4d4a2a29e5e64f1f1713c436b2ea00914361e773ce8233828dea0e135784",
+        "releaseTag": "mpcvr-deps-rife-models-e55a4d4a2a29e5e6",
+        "schemaVersion": 1,
+        "sourceRepository": "marcmy/VideoRenderer",
+        "sourceCommit": "0fe38d491475557390da4ff90e60fb7fb33a4185",
+        "provenance": {
+          "operation": "validated dependency build",
+          "repackaged": true
+        },
+        "compatibility": {
+          "platform": "windows-x64",
+          "gpuVendor": "NVIDIA",
+          "runtimeAbi": 2,
+          "architectures": [
+            "sm75",
+            "sm86",
+            "sm89",
+            "sm120"
+          ]
+        },
+        "files": {
+          "MPCVR-RIFE-Models.zip": {
+            "sha256": "326d0cbf51b88b9f668fd4923a0b6e41d727adc5bb0330699e76e88f49193351",
+            "bytes": 50004404,
+            "url": "https://github.com/marcmy/VideoRenderer-Dependencies/releases/download/mpcvr-deps-rife-models-e55a4d4a2a29e5e6/MPCVR-RIFE-Models.zip"
+          },
+          "model-manifest.json": {
+            "sha256": "acd5ef82edda8ae233a0d21312bf09c62bf9d0b28eafa551110dc076898c4ebb",
+            "bytes": 2001,
+            "url": "https://github.com/marcmy/VideoRenderer-Dependencies/releases/download/mpcvr-deps-rife-models-e55a4d4a2a29e5e6/model-manifest.json"
+          },
+          "RIFE-model-license.txt": {
+            "sha256": "7932fb49341512b959b1744a6d9cbb39e5a1ec89da438a34d0454d5d8df9fecd",
+            "bytes": 1062,
+            "url": "https://github.com/marcmy/VideoRenderer-Dependencies/releases/download/mpcvr-deps-rife-models-cc46eaca0cda87fa/RIFE-model-license.txt"
+          }
+        }
+      }
+    },
+    "maxine": {
+      "releaseTag": "mpcvr-deps-maxine-0406b82d25661207",
+      "manifestSha256": "66c5142c25e2e663246e2238bb3e78365686073277d41dab93bb27d77e236f6b",
+      "manifestUrl": "https://github.com/marcmy/VideoRenderer-Dependencies/releases/download/mpcvr-deps-maxine-0406b82d25661207/maxine.json",
+      "manifest": {
+        "component": "maxine",
+        "recipeVersion": 1,
+        "buildRecipe": {},
+        "toolchain": {},
+        "inputs": {
+          "tools/MaxineRuntimeInstaller/Build-MPCVRMaxineRuntime.py": "fb620ac4895428032172fd0e5b584391471e4855"
+        },
+        "sourceFingerprint": "0406b82d25661207a2506ab20db7e9d2e68d4264c2247eee3c54bf76c7ef339b",
+        "releaseTag": "mpcvr-deps-maxine-0406b82d25661207",
+        "schemaVersion": 1,
+        "sourceRepository": "marcmy/VideoRenderer",
+        "sourceCommit": "bea5902b1a98488fce1cfc9df9480d388a6bc2af",
+        "provenance": {
+          "rendererRelease": "maxine-rife-1322-1-bea5902b",
+          "runtimeRelease": "maxine-rife-1322-1-bea5902b-rife-runtime",
+          "repackaged": false
+        },
+        "compatibility": {
+          "platform": "windows-x64",
+          "gpuVendor": "NVIDIA",
+          "runtimeAbi": 2,
+          "architectures": [
+            "sm75",
+            "sm86",
+            "sm89",
+            "sm120"
+          ]
+        },
+        "files": {
+          "MPCVR-Maxine-Runtime.zip": {
+            "sha256": "debae64aecfb196d30c5e3cb5f679bd4c19a542181196053c0063eee805efb35",
+            "bytes": 435729219,
+            "url": "https://github.com/marcmy/VideoRenderer-Dependencies/releases/download/mpcvr-deps-maxine-0406b82d25661207/MPCVR-Maxine-Runtime.zip"
+          },
+          "Maxine-SDK-License.pdf": {
+            "sha256": "3749955ea638199e317d87261512dc9baa6d4d4be424f21a1f9b609e54154703",
+            "bytes": 547595,
+            "url": "https://github.com/marcmy/VideoRenderer-Dependencies/releases/download/mpcvr-deps-maxine-0406b82d25661207/Maxine-SDK-License.pdf"
+          }
+        }
+      }
+    }
+  }
+}

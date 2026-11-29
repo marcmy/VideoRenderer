@@ -20,13 +20,21 @@
 
 #pragma once
 
+#include <memory>
+#include "IVideoRenderer.h"
+
+class CRifePlaybackPipeline;
+
 #include <mfidl.h>
 #include <dxva2api.h>
+#include <atomic>
+#include <deque>
+#include <mutex>
 #include <thread>
 #include "renbase2.h"
-#include "IVideoRenderer.h"
 #include "DX9VideoProcessor.h"
 #include "DX11VideoProcessor.h"
+#include "RollingTimingWindow.h"
 #include <ISubRender.h>
 #include <ISubRender11.h>
 #include <ID3DFullscreenControl.h>
@@ -133,6 +141,43 @@ private:
 	CSize m_videoSize, m_videoAspectRatio;
 
 	HRESULT Init(const bool bCreateWindow);
+	HRESULT WaitForStreamTime(REFERENCE_TIME streamTime);
+
+	struct FrameInterpolationPresentation {
+		UINT sourceSurface = UINT_MAX;
+		REFERENCE_TIME streamTime = INVALID_TIME;
+		REFERENCE_TIME graphStart = 0;
+		CComPtr<IReferenceClock> clock;
+		uint64_t generation = 0;
+		bool synthetic = false;
+	};
+	std::mutex m_FrameInterpolationPresenterMutex;
+	std::deque<FrameInterpolationPresentation> m_FrameInterpolationPresenterQueue;
+	std::thread m_FrameInterpolationPresenterThread;
+	CAMEvent m_FrameInterpolationPresenterWake;
+	std::atomic_bool m_bStopFrameInterpolationPresenter = false;
+	std::atomic<uint64_t> m_FrameInterpolationPresenterGeneration = 0;
+	std::atomic_uint32_t m_FrameInterpolationPresenterDepth = 0;
+	std::atomic_uint32_t m_FrameInterpolationPresenterMaxDepth = 0;
+	std::atomic_uint64_t m_FrameInterpolationPresenterLastLateUs = 0;
+	std::atomic_uint64_t m_FrameInterpolationPresenterMaxLateUs = 0;
+	std::atomic_uint64_t m_FrameInterpolationPresenterLastRenderUs = 0;
+	std::atomic_uint64_t m_FrameInterpolationPresenterMaxRenderUs = 0;
+	std::atomic_uint64_t m_FrameInterpolationPresenterStaleDrops = 0;
+	std::atomic_uint64_t m_FrameInterpolationPresenterRenderedFrames = 0;
+	CRollingTimingWindow<256> m_FrameInterpolationPresenterLateTiming;
+	CRollingTimingWindow<256> m_FrameInterpolationPresenterRenderTiming;
+	CRollingTimingWindow<256> m_FrameInterpolationPresenterPreparationTiming;
+
+	void FrameInterpolationPresenter();
+	bool WaitForFrameInterpolationTime(const FrameInterpolationPresentation& frame, HANDLE timer, REFERENCE_TIME preparationLead = 0);
+	bool QueueFrameInterpolationSource(UINT sourceSurface, REFERENCE_TIME streamTime,
+		bool synthetic, uint64_t expectedGeneration);
+	bool ReclaimFrameInterpolationPresentationSource();
+	void ResetFrameInterpolationPresenterQueue();
+	void StopFrameInterpolationPresenter();
+	friend class CRifePlaybackPipeline;
+	std::unique_ptr<CRifePlaybackPipeline> m_RifePipeline;
 
 	std::atomic_bool m_bDisplayModeChanging = false;
 
@@ -152,6 +197,7 @@ public:
 	HRESULT CheckMediaType(const CMediaType *pmt) override;
 	HRESULT SetMediaType(const CMediaType *pmt) override;
 	HRESULT DoRenderSample(IMediaSample* pSample) override;
+	HRESULT ReceiveLegacy(IMediaSample* pMediaSample);
 	HRESULT Receive(IMediaSample* pMediaSample) override;
 
 	HRESULT BeginFlush() override;
@@ -160,6 +206,11 @@ public:
 	void UpdateDisplayInfo();
 	void OnDisplayModeChange(const bool bReset = false);
 	void OnWindowMove();
+
+	// Renderer hotkeys for Maxine, RIFE and SDR enhancement (RifeVideoRenderer.inl).
+	void RegisterFeatureHotkeys();
+	void OnFeatureHotkey(int feature);
+	void OnFeatureHotkeyMessageExpired();
 
 	DECLARE_IUNKNOWN
 	STDMETHODIMP NonDelegatingQueryInterface(REFIID riid, void** ppv);
@@ -268,9 +319,12 @@ public:
 	STDMETHODIMP GetVideoProcessorInfo(std::wstring& str);
 	STDMETHODIMP_(bool) GetActive();
 
+	STDMETHODIMP_(void) GetSettingsLegacy(Settings_t& setings);
 	STDMETHODIMP_(void) GetSettings(Settings_t& setings);
+	STDMETHODIMP_(void) SetSettingsLegacy(const Settings_t& setings);
 	STDMETHODIMP_(void) SetSettings(const Settings_t& setings);
 
+	STDMETHODIMP SaveSettingsLegacy();
 	STDMETHODIMP SaveSettings();
 
 	// ISubRender (DX9)

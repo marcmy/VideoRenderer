@@ -1,0 +1,35 @@
+MPC Video Renderer Maxine + RIFE third-party notice index
+
+This file identifies third-party components and the notice files distributed with
+the MPCVR Maxine + RIFE setup package and its pinned dependency releases. The notice files are the
+authoritative license/notice text for those components.
+
+NVIDIA Maxine Video Effects / VideoSuperRes runtime
+Runtime version: 1.3.0.0
+Source: https://developer.nvidia.com/maxine
+License source: https://developer.nvidia.com/downloads/maxine-sdk-license
+Bundled notice: Maxine-SDK-License.pdf
+SDK source: https://pypi.nvidia.com/nvidia-vfx/nvidia_vfx-0.2.0.0-cp312-abi3-win_amd64.whl
+SDK source SHA-256: cebaa12411f7e22b39293205c5c4d07b8073d14ca1e0e7727ee4375207a36445
+Additional SDK notices: MPCVR-Maxine-Runtime.zip, nvvfx/libs/LICENSES/
+
+NVIDIA CUDA Toolkit 13.5.0 / CUDA Runtime 13.5.37
+Source: https://developer.download.nvidia.com/compute/cuda/redist/
+License source: https://developer.download.nvidia.com/compute/cuda/redist/cuda_cudart/LICENSE.txt
+Bundled notice: CUDA-LICENSE.txt
+
+NVIDIA TensorRT 11.5.0.63 for CUDA 13.5
+Source: https://developer.nvidia.com/tensorrt
+License source: https://docs.nvidia.com/deeplearning/tensorrt/latest/reference/sla.html
+Pinned repository snapshot: tools/RifeRuntimeInstaller/licenses/TensorRT-SLA.html
+Snapshot SHA-256: eea91074c3bb4db31015e9c4bece1a1ff7db3ca59bdc3ad0d5b3c344aeb5cba4
+Bundled notice: TensorRT-SLA.html
+
+RIFE 4.4, 4.6, 4.15 Lite, and 4.25 Lite models
+Model source releases: https://github.com/AmusementClub/vs-mlrt/releases/tag/model-20220923 and https://github.com/AmusementClub/vs-mlrt/releases/tag/external-models
+Model license source commit: https://github.com/hzwer/Practical-RIFE/tree/bbfd2ea90910789a860ea3e2b32a240cd577b75e
+Bundled notice: LICENSES/RIFE-model-license.txt
+
+The RIFE model package also contains SOURCE.txt with the pinned source archive,
+source SHA-256, model-license commit, and model-license SHA-256 used by the
+release workflow.
