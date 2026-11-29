@@ -1,0 +1,32 @@
+name: Test player updater
+
+# Historical diagnostics; normal CI uses the comprehensive reusable validation.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: windows-2022
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Parse and validate updater
+        shell: pwsh
+        run: |
+          $errors = $null
+          [void][System.Management.Automation.Language.Parser]::ParseFile(
+            (Resolve-Path '.\tools\MPCVRUpdater\Update-MPCVR.ps1'),
+            [ref]$null,
+            [ref]$errors
+          )
+          if ($errors.Count -gt 0) {
+            $errors | Format-List | Out-String | Write-Error
+            exit 1
+          }
+
+          .\tools\MPCVRUpdater\Update-MPCVR.ps1 -ValidateOnly -NoPause

@@ -1,40 +1,114 @@
-name: Build VideoRenderer
-
+name: Build and release renderer
 on:
   push:
-    paths-ignore:
-      - .github/workflows/main.yml
-      - '**.txt'
-      - '**.md'
-      - '**.cmd'
-      - '**.vcxproj.filters'
+    branches: [master]
   pull_request:
-    paths-ignore:
-      - .github/workflows/main.yml      
-      - '**.txt'
-      - '**.md'
-      - '**.cmd'
-      - '**.vcxproj.filters'
-
+  workflow_dispatch:
+permissions:
+  contents: read
 jobs:
   build:
     runs-on: windows-2022
-
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v6
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           submodules: recursive
-
-      - name: Build VideoRenderer
-        run: |
-          .\\build_mpcvr.cmd NoWait
+      - name: Fetch upstream version history
         shell: pwsh
-
-      - name: Upload build artifacts
-        uses: actions/upload-artifact@v7
+        run: |
+          git remote add upstream https://github.com/Aleksoid1978/VideoRenderer.git
+          git fetch --no-tags upstream master
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Verify pinned dependencies without downloading runtimes
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python tools/Dev/dependencies.py check --lock dependencies.lock.json --published
+      - name: Build x86 and x64 and verify compiled version resources
+        shell: pwsh
+        run: ./dev.ps1 build -Architecture both -Flavor auto
+      - name: CPU, WARP, ABI, scheduler, lifecycle, cache, scene, precision and dialog regressions
+        shell: pwsh
+        run: ./dev.ps1 test
+      - name: Package small renderer and setup artifacts
+        shell: pwsh
+        run: python tools/Dev/release.py package --version _bin/source-version.json --architecture both --output _artifacts/release
+      - name: Validate the lightweight setup offline
+        shell: pwsh
+        run: |
+          Expand-Archive _artifacts/release/MPCVR-Setup.zip _artifacts/setup-validation
+          foreach ($hostName in @('powershell.exe','pwsh.exe')) {
+            & $hostName -NoLogo -NoProfile -ExecutionPolicy Bypass -File _artifacts/setup-validation/Install-MPCVR-Maxine-RIFE.ps1 -ValidateOnly -NoPause
+            if ($LASTEXITCODE -ne 0) { throw 'Lightweight setup validation failed.' }
+          }
+      - uses: actions/upload-artifact@v7
         with:
-          name: "MPC Video Renderer" 
-          path: _bin/MpcVideoRenderer*.zip
+          name: renderer-release
+          path: _artifacts/release/
           compression-level: 0
+          if-no-files-found: error
+  validate-updater:
+    uses: ./.github/workflows/validate-player-updater.yml
+  # Downloads third-party installers, so it reports on pull requests without gating publication.
+  validate-real-players:
+    needs: build
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: renderer-release
+          path: release
+      - name: Install real MPC-HC, MPC-BE and K-Lite, update them and check what each one loads
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: ./tools/MPCVRUpdater/Test-RealPlayers.ps1 -PackageArchive release/MPCVR-Portable.zip -ChecksumFile release/SHA256SUMS.txt -WorkRoot $env:RUNNER_TEMP/real-players
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: real-player-screenshots
+          path: ${{ runner.temp }}/real-players/*.png
+          if-no-files-found: ignore
+          retention-days: 7
+  validate-maxine-installer:
+    uses: ./.github/workflows/validate-maxine-runtime-installer.yml
+  validate-rife-installer:
+    uses: ./.github/workflows/validate-rife-runtime-installer.yml
+  publish:
+    needs: [build, validate-updater, validate-maxine-installer, validate-rife-installer]
+    if: github.ref == 'refs/heads/master' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+      artifact-metadata: write
+    concurrency:
+      group: renderer-release-promotion
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v8
+        with:
+          name: renderer-release
+          path: release
+      - name: Attest packaged renderer archives before publication
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: release/*.zip
+      - name: Verify and publish this source revision, then guard latest promotion
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MPCVR_KEEP_ONE_RELEASE: ${{ vars.MPCVR_KEEP_ONE_RELEASE }}
+        run: python tools/Dev/release.py publish --directory release
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: previous-renderer-recovery
+          path: _artifacts/release-retention/
+          compression-level: 0
+          if-no-files-found: ignore
+          retention-days: 30

@@ -1,0 +1,325 @@
+name: Build RIFE TensorRT runtime
+
+on:
+  workflow_call:
+    inputs:
+      source_ref:
+        type: string
+        default: master
+      source_repository:
+        type: string
+        default: marcmy/VideoRenderer
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  runtime:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    env:
+      CUDA_VERSION: 13.5.0
+      CUDA_COMPILER_VERSION: 13.5.37
+      CUDA_RUNTIME_VERSION: 13.5.37
+      TENSORRT_VERSION: 11.5.0.63
+      TENSORRT_SLA_SHA256: eea91074c3bb4db31015e9c4bece1a1ff7db3ca59bdc3ad0d5b3c344aeb5cba4
+      CUDA_LICENSE_SHA256: e2c71babfd18a8e69542dd7e9ca018f9caa438094001a58e6bc4d8c999bf0d07
+      NVIDIA_DOWNLOAD_CACHE: ${{ github.workspace }}\_rife-download-cache
+      CUDA_ROOT: ${{ github.workspace }}\_rife-deps\cuda-13.5
+      TENSORRT_ARCHIVE: ${{ github.workspace }}\_rife-download-cache\TensorRT-11.5.0.63.zip
+      TENSORRT_EXPECTED_SHA256: 802faa3ca9ca15715b41b5057b8c85a906a26515f64eed410b596b376e2fa9da
+      TENSORRT_EXTRACT: ${{ github.workspace }}\_rife-deps\tensorrt
+      BUILD_DIR: ${{ github.workspace }}\_rife-runtime-build
+      PACKAGE_DIR: ${{ github.workspace }}\_rife-runtime-package
+      BUNDLE_DIR: ${{ github.workspace }}\_rife-runtime-bundle
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: ${{ inputs.source_repository || 'marcmy/VideoRenderer' }}
+          ref: ${{ inputs.source_ref || github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Cache pinned NVIDIA SDK archives
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: ${{ github.workspace }}\_rife-download-cache
+          key: rife-nvidia-sdk-windows-cuda-13.5.0-tensorrt-11.5.0.63-${{ github.repository }}-${{ github.ref }}-v1
+
+      - name: Enter Visual Studio x64 developer shell
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw 'Visual Studio C++ toolchain was not found' }
+          Import-Module (Join-Path $vs 'Common7\Tools\Microsoft.VisualStudio.DevShell.dll')
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+          "VS_INSTALL=$vs" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "VSCMD_ARG_TGT_ARCH=x64" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          cl 2>&1 | Select-Object -First 3
+          cmake --version
+          ninja --version
+
+      - name: Download pinned CUDA 13.5.0 build components
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path $env:CUDA_ROOT | Out-Null
+          New-Item -ItemType Directory -Force -Path $env:NVIDIA_DOWNLOAD_CACHE | Out-Null
+
+          function Add-CudaArchive([string]$name, [string]$relativePath, [string]$sha256) {
+              $zip = Join-Path $env:NVIDIA_DOWNLOAD_CACHE "$name.zip"
+              $extract = Join-Path $env:RUNNER_TEMP "$name-extract"
+              $url = "https://developer.download.nvidia.com/compute/cuda/redist/$relativePath"
+              if (-not (Test-Path -LiteralPath $zip -PathType Leaf)) {
+                  Write-Host "Downloading $url"
+                  & curl.exe --fail --location --retry 3 --output $zip $url
+                  if ($LASTEXITCODE -ne 0) { throw "curl failed for $name" }
+              }
+              else {
+                  Write-Host "Using cached $name archive"
+              }
+
+              $actual = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLowerInvariant()
+              if ($actual -ne $sha256) {
+                  Remove-Item -LiteralPath $zip -Force -ErrorAction SilentlyContinue
+                  throw "$name SHA-256 mismatch: $actual"
+              }
+
+              Remove-Item -Recurse -Force $extract -ErrorAction SilentlyContinue
+              Expand-Archive -Path $zip -DestinationPath $extract
+              $root = Get-ChildItem -Path $extract -Directory | Select-Object -First 1
+              if (-not $root) { throw "$name archive did not contain a root directory" }
+              Copy-Item -Path (Join-Path $root.FullName '*') -Destination $env:CUDA_ROOT -Recurse -Force
+          }
+
+          Add-CudaArchive 'cuda_nvcc' `
+            'cuda_nvcc/windows-x86_64/cuda_nvcc-windows-x86_64-13.5.37-archive.zip' `
+            'daf9ea2304917ea6426be5fbe0e86c34cccc07c4f593cbc9070da54a8f7f4b27'
+          Add-CudaArchive 'cuda_crt' `
+            'cuda_crt/windows-x86_64/cuda_crt-windows-x86_64-13.5.37-archive.zip' `
+            'acf9730a9731f08fab5719684ed3e64f16cb592571c700bfa342fe32d3ca2047'
+          Add-CudaArchive 'libnvvm' `
+            'libnvvm/windows-x86_64/libnvvm-windows-x86_64-13.5.37-archive.zip' `
+            '0cb16fa041acd156b3654b66f182f65373a4ebfd4c2353ce7303f4d1b1eb88b2'
+          Add-CudaArchive 'cuda_cudart' `
+            'cuda_cudart/windows-x86_64/cuda_cudart-windows-x86_64-13.5.37-archive.zip' `
+            'ef9747b13bd2c2c199a5f2756b56c94d0b5acf04556ce95ef4649122ee9b752a'
+          Add-CudaArchive 'cuda_cccl' `
+            'cccl/windows-x86_64/cccl-windows-x86_64-13.3.5.0.6-archive.zip' `
+            '33b31a28db58aff9bd0a60a53e8424086b65da0684dade8f3c81ff2ff6f6a563'
+
+          $nvcc = Join-Path $env:CUDA_ROOT 'bin\nvcc.exe'
+          if (-not (Test-Path $nvcc)) { throw "nvcc not found at $nvcc" }
+          & $nvcc --version
+          "CUDAToolkit_ROOT=$env:CUDA_ROOT" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "$env:CUDA_ROOT\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Download TensorRT 11.5.0.63 for CUDA 13.5
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path $env:NVIDIA_DOWNLOAD_CACHE | Out-Null
+          $url = 'https://developer.nvidia.com/downloads/compute/machine-learning/tensorrt/11.5.0/zip/TensorRT-Enterprise-11.5.0.63-Windows-amd64-cuda-13.5-Release-external.zip'
+          if (-not (Test-Path -LiteralPath $env:TENSORRT_ARCHIVE -PathType Leaf)) {
+              & curl.exe --fail --location --retry 3 --output $env:TENSORRT_ARCHIVE $url
+              if ($LASTEXITCODE -ne 0) { throw 'TensorRT download failed' }
+          }
+          else {
+              Write-Host 'Using cached TensorRT archive'
+          }
+
+          $actual = (Get-FileHash -Algorithm SHA256 $env:TENSORRT_ARCHIVE).Hash.ToLowerInvariant()
+          if ($actual -ne $env:TENSORRT_EXPECTED_SHA256) {
+              Remove-Item -LiteralPath $env:TENSORRT_ARCHIVE -Force -ErrorAction SilentlyContinue
+              throw "TensorRT SHA-256 mismatch: $actual"
+          }
+
+          Remove-Item -Recurse -Force $env:TENSORRT_EXTRACT -ErrorAction SilentlyContinue
+          Expand-Archive -Path $env:TENSORRT_ARCHIVE -DestinationPath $env:TENSORRT_EXTRACT
+          $root = Get-ChildItem -Path $env:TENSORRT_EXTRACT -Directory | Where-Object Name -Like 'TensorRT-*' | Select-Object -First 1
+          if (-not $root) { throw 'TensorRT root directory was not found after extraction' }
+          "TENSORRT_ROOT=$($root.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "TENSORRT_DOWNLOAD_SHA256=$actual" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Get-ChildItem (Join-Path $root.FullName 'bin') -Filter 'nvinfer*.dll' | Select-Object -First 8 -ExpandProperty Name
+
+      - name: Configure and build runtime
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vs = $env:VS_INSTALL
+          Import-Module (Join-Path $vs 'Common7\Tools\Microsoft.VisualStudio.DevShell.dll')
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+
+          cmake -S tools/RifeTensorRTRuntime -B $env:BUILD_DIR -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            "-DCMAKE_CUDA_COMPILER=$env:CUDA_ROOT\bin\nvcc.exe" `
+            "-DCUDAToolkit_ROOT=$env:CUDA_ROOT" `
+            "-DTENSORRT_ROOT=$env:TENSORRT_ROOT"
+          if ($LASTEXITCODE -ne 0) { throw 'CMake configure failed' }
+
+          cmake --build $env:BUILD_DIR --parallel
+          if ($LASTEXITCODE -ne 0) { throw 'RIFE runtime build failed' }
+
+      - name: Set up Python
+        # Packs the stable library ZIP; a fixed version keeps its compressor stable too.
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+        with:
+          python-version: '3.12'
+
+      - name: Validate and package runtime bundle
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dll = Get-ChildItem -Path $env:BUILD_DIR -Recurse -Filter 'MPCVRRifeRuntime64.dll' | Select-Object -First 1
+          if (-not $dll) { throw 'MPCVRRifeRuntime64.dll was not produced' }
+
+          $vs = $env:VS_INSTALL
+          Import-Module (Join-Path $vs 'Common7\Tools\Microsoft.VisualStudio.DevShell.dll')
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+          $depends = (& dumpbin /dependents $dll.FullName 2>&1 | Out-String)
+          foreach ($requiredDependency in @('nvinfer_11.dll', 'nvonnxparser_11.dll')) {
+              if ($depends -notmatch ('(?im)^\s*' + [regex]::Escape($requiredDependency) + '\s*$')) {
+                  throw "Built runtime is missing expected dependency: $requiredDependency"
+              }
+          }
+          if ($depends -match '(?im)^\s*nvinfer_plugin_11\.dll\s*$') {
+              throw 'MPCVRRifeRuntime64.dll unexpectedly depends on nvinfer_plugin_11.dll; update the audited common-runtime contract before packaging it.'
+          }
+
+          Remove-Item -LiteralPath $env:PACKAGE_DIR -Recurse -Force -ErrorAction SilentlyContinue
+          Remove-Item -LiteralPath $env:BUNDLE_DIR -Recurse -Force -ErrorAction SilentlyContinue
+          $runtime = Join-Path $env:PACKAGE_DIR 'runtime'
+          $libraries = Join-Path $env:PACKAGE_DIR 'libraries'
+          $architectures = Join-Path $env:PACKAGE_DIR 'architecture'
+          New-Item -ItemType Directory -Force -Path $runtime | Out-Null
+          New-Item -ItemType Directory -Force -Path $libraries | Out-Null
+          New-Item -ItemType Directory -Force -Path $architectures | Out-Null
+          New-Item -ItemType Directory -Force -Path $env:BUNDLE_DIR | Out-Null
+
+          function Resolve-RequiredFile([string]$Root, [string]$Name) {
+              $matches = @(Get-ChildItem -LiteralPath $Root -Recurse -File -Filter $Name)
+              if ($matches.Count -eq 0) { throw "Pinned NVIDIA package is missing required file '$Name' under '$Root'" }
+              if ($matches.Count -gt 1) { throw "Pinned NVIDIA package contains multiple '$Name' files under '$Root'; packaging is ambiguous" }
+              $matches[0].FullName
+          }
+
+          Copy-Item -LiteralPath $dll.FullName -Destination (Join-Path $runtime 'MPCVRRifeRuntime64.dll')
+          foreach ($name in @('nvinfer_11.dll', 'nvonnxparser_11.dll', 'nvinfer_builder_resource_ptx_11.dll')) {
+              Copy-Item -LiteralPath (Resolve-RequiredFile $env:TENSORRT_ROOT $name) -Destination $libraries
+          }
+
+          $buildInfo = @"
+          MPCVR RIFE TensorRT runtime build
+          Runtime ABI: 2
+          TensorRT: $env:TENSORRT_VERSION
+          TensorRT archive SHA-256: $env:TENSORRT_DOWNLOAD_SHA256
+          CUDA toolkit: $env:CUDA_VERSION
+          CUDA compiler: $env:CUDA_COMPILER_VERSION
+          CUDA runtime: $env:CUDA_RUNTIME_VERSION
+          CUDA runtime linkage: CUDA 13 hybrid loader supplied by the NVIDIA display driver.
+          Supported compute capabilities: 7.5 (sm75), 8.6 (sm86), 8.9 (sm89), 12.0 (sm120)
+          TensorRT engines: generated locally; no prebuilt .plan files are distributed.
+          "@
+          # Written at build time, so it belongs with the DLL and never in the library package.
+          $buildInfo | Set-Content -Encoding utf8 (Join-Path $runtime 'BUILD-INFO.txt')
+          $buildInfo | Set-Content -Encoding utf8 (Join-Path $env:BUNDLE_DIR 'BUILD-INFO.txt')
+          $depends | Set-Content -Encoding utf8 (Join-Path $env:BUNDLE_DIR 'DEPENDENCIES.txt')
+
+          $archEntries = @(
+              [pscustomobject]@{ computeCapability = '7.5'; key = 'sm75'; builderResource = 'nvinfer_builder_resource_sm75_11.dll' },
+              [pscustomobject]@{ computeCapability = '8.6'; key = 'sm86'; builderResource = 'nvinfer_builder_resource_sm86_11.dll' },
+              [pscustomobject]@{ computeCapability = '8.9'; key = 'sm89'; builderResource = 'nvinfer_builder_resource_sm89_11.dll' },
+              [pscustomobject]@{ computeCapability = '12.0'; key = 'sm120'; builderResource = 'nvinfer_builder_resource_sm120_11.dll' }
+          )
+          foreach ($entry in $archEntries) {
+              $destination = Join-Path $architectures $entry.key
+              New-Item -ItemType Directory -Force -Path $destination | Out-Null
+              Copy-Item -LiteralPath (Resolve-RequiredFile $env:TENSORRT_ROOT $entry.builderResource) -Destination $destination
+          }
+
+          [pscustomobject]@{
+              schemaVersion = 1
+              cudaVersion = $env:CUDA_VERSION
+              cudaRuntimeVersion = $env:CUDA_RUNTIME_VERSION
+              tensorRtVersion = $env:TENSORRT_VERSION
+              runtimeAbi = 2
+              architectures = $archEntries
+          } | ConvertTo-Json -Depth 5 | Set-Content -Encoding utf8 (Join-Path $env:BUNDLE_DIR 'runtime-manifest.json')
+
+          foreach ($package in @(@($runtime, 'MPCVR-RIFE-Runtime.zip'), @($libraries, 'MPCVR-RIFE-Libraries.zip'))) {
+              & python tools/Dev/dependencies.py pack --source $package[0] --output (Join-Path $env:BUNDLE_DIR $package[1])
+              if ($LASTEXITCODE -ne 0) { throw "Failed to package $($package[1])" }
+          }
+          foreach ($entry in $archEntries) {
+              $source = Join-Path $architectures $entry.key
+              Compress-Archive -Path (Join-Path $source '*') -DestinationPath (Join-Path $env:BUNDLE_DIR "MPCVR-RIFE-$($entry.key).zip")
+          }
+
+          $archives = @('MPCVR-RIFE-Runtime.zip', 'MPCVR-RIFE-Libraries.zip', 'MPCVR-RIFE-sm75.zip', 'MPCVR-RIFE-sm86.zip', 'MPCVR-RIFE-sm89.zip', 'MPCVR-RIFE-sm120.zip')
+          @(
+              foreach ($archive in $archives) {
+                  $hash = (Get-FileHash -LiteralPath (Join-Path $env:BUNDLE_DIR $archive) -Algorithm SHA256).Hash.ToLowerInvariant()
+                  "$hash  $archive"
+              }
+          ) | Set-Content -Encoding ascii (Join-Path $env:BUNDLE_DIR 'SHA256SUMS.txt')
+
+          $notices = @(
+              [pscustomobject]@{
+                  Name = 'TensorRT-SLA.html'
+                  SourcePath = Join-Path $env:GITHUB_WORKSPACE 'tools/RifeRuntimeInstaller/licenses/TensorRT-SLA.html'
+                  Url = $null
+                  Sha256 = $env:TENSORRT_SLA_SHA256
+              },
+              [pscustomobject]@{
+                  Name = 'CUDA-LICENSE.txt'
+                  SourcePath = $null
+                  Url = 'https://developer.download.nvidia.com/compute/cuda/redist/cuda_cudart/LICENSE.txt'
+                  Sha256 = $env:CUDA_LICENSE_SHA256
+              }
+          )
+          foreach ($notice in $notices) {
+              $destination = Join-Path $env:BUNDLE_DIR $notice.Name
+              if ($notice.SourcePath) {
+                  # Use the checksum-pinned snapshot; /latest/ changes with NVIDIA's docs.
+                  Copy-Item -LiteralPath $notice.SourcePath -Destination $destination
+              }
+              else {
+                  & curl.exe --fail --location --retry 3 --output $destination $notice.Url
+                  if ($LASTEXITCODE -ne 0) {
+                      throw "Failed to download required NVIDIA notice: $($notice.Name)"
+                  }
+              }
+              $actual = (Get-FileHash -LiteralPath $destination -Algorithm SHA256).Hash.ToLowerInvariant()
+              if ($actual -ne $notice.Sha256) {
+                  Remove-Item -LiteralPath $destination -Force -ErrorAction SilentlyContinue
+                  throw "$($notice.Name) SHA-256 mismatch: $actual"
+              }
+          }
+
+          Get-Content (Join-Path $env:BUNDLE_DIR 'SHA256SUMS.txt')
+          Get-Content (Join-Path $env:BUNDLE_DIR 'DEPENDENCIES.txt')
+
+      - name: Validate assembled runtime bundle
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          powershell.exe -NoLogo -NoProfile -ExecutionPolicy Bypass -File `
+            tools/RifeRuntimeInstaller/Test-RifeRuntimePackage.ps1 -BundleRoot $env:BUNDLE_DIR
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          pwsh.exe -NoLogo -NoProfile -File `
+            tools/RifeRuntimeInstaller/Test-RifeRuntimePackage.ps1 -BundleRoot $env:BUNDLE_DIR
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload runtime artifact
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: mpcvr-rife-runtime-bundle
+          path: ${{ github.workspace }}\_rife-runtime-bundle\
+          if-no-files-found: error
+          compression-level: 0
