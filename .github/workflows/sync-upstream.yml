@@ -3,11 +3,7 @@ on:
   schedule:
     - cron: '17 */6 * * *'
   workflow_dispatch:
-permissions:
-  contents: write
-  pull-requests: write
-  issues: write
-  actions: write
+permissions: {}
 concurrency:
   group: upstream-sync
   cancel-in-progress: false
@@ -39,6 +35,10 @@ jobs:
           fi
 
   sync:
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
     runs-on: windows-2022
     environment: upstream-sync
     steps:
