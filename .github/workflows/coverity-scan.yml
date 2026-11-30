@@ -10,12 +10,12 @@ on:
         type: boolean
         default: false
       msvc_version:
-        description: 'MSVC version for this scan (14.40 is experimental)'
+        description: 'MSVC version for this scan (14.44 is an optional fallback)'
         type: choice
         options:
-          - '14.44'
           - '14.40'
-        default: '14.44'
+          - '14.44'
+        default: '14.40'
 
 permissions: {}
 
@@ -78,7 +78,7 @@ jobs:
       - name: Prepare selected MSVC toolset
         shell: pwsh
         env:
-          COVERITY_MSVC_VERSION: ${{ inputs.msvc_version || '14.44' }}
+          COVERITY_MSVC_VERSION: ${{ inputs.msvc_version || '14.40' }}
         run: |
           $version = $env:COVERITY_MSVC_VERSION
           if ($version -notin @('14.44', '14.40')) { throw 'Unsupported MSVC selection' }
