@@ -73,9 +73,10 @@ jobs:
           & (Join-Path $env:COVERITY_BIN 'cov-configure.exe') --msvc
           if ($LASTEXITCODE -ne 0) { throw 'Coverity compiler configuration failed' }
           $pwsh = (Get-Command pwsh.exe -ErrorAction Stop).Source
-          & (Join-Path $env:COVERITY_BIN 'cov-build.exe') --dir cov-int $pwsh -NoLogo -NoProfile -File dev.ps1 build -Architecture x64 -Flavor auto
+          $captureDir = Join-Path $env:RUNNER_TEMP 'cov-int'
+          & (Join-Path $env:COVERITY_BIN 'cov-build.exe') --dir $captureDir $pwsh -NoLogo -NoProfile -File dev.ps1 build -Architecture x64 -Flavor auto
           if ($LASTEXITCODE -ne 0) { throw 'Coverity capture failed' }
-          if (!(Test-Path -LiteralPath cov-int/build-log.txt)) { throw 'Coverity capture log missing' }
+          if (!(Test-Path -LiteralPath (Join-Path $captureDir 'build-log.txt'))) { throw 'Coverity capture log missing' }
 
       - name: Compress and submit capture
         shell: pwsh
@@ -86,7 +87,7 @@ jobs:
         run: |
           if ($env:COVERITY_SCAN_PROJECT_ID -notmatch '^\d+$') { throw 'Set COVERITY_SCAN_PROJECT_ID to the numeric Coverity project ID.' }
           $archive = Join-Path $env:RUNNER_TEMP 'videorenderer-coverity.tar.xz'
-          & tar.exe -cJf $archive cov-int
+          & tar.exe -cJf $archive -C $env:RUNNER_TEMP cov-int
           if ($LASTEXITCODE -ne 0) { throw 'Capture compression failed' }
           Write-Host "Archive bytes: $((Get-Item -LiteralPath $archive).Length)"
           $version = (git rev-parse --short=12 HEAD).Trim()
