@@ -6,7 +6,8 @@ param(
     [ValidateSet('auto','release','local','test')][string]$Flavor='local',
     [string]$Output,
     [string]$Component,
-    [switch]$Offline
+    [switch]$Offline,
+    [ValidatePattern('^14\.\d{2}\.\d+$')][string]$MsvcVersion
 )
 $ErrorActionPreference='Stop'
 $repoRoot=$PSScriptRoot
@@ -62,7 +63,10 @@ function Build-Renderer {
     $previousPreinitPath=$env:__VSCMD_PREINIT_PATH
     try {
         $env:__VSCMD_PREINIT_PATH=$env:PATH
-        Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+        $devArgs = '-arch=x64 -host_arch=x64'
+        if ($MsvcVersion) { $devArgs += " -vcvars_ver=$MsvcVersion" }
+        Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments $devArgs
+        if ($MsvcVersion -and $env:VCToolsVersion.TrimEnd('\') -ne $MsvcVersion) { throw "Unexpected MSVC: $env:VCToolsVersion" }
     } finally { $env:__VSCMD_PREINIT_PATH=$previousPreinitPath }
     Set-BuildSearchPath $nasmExecutable
     Set-Location -LiteralPath $repoRoot
@@ -70,7 +74,9 @@ function Build-Renderer {
     $architectures=if ($Architecture -eq 'both') {@('x86','x64')} else {@($Architecture)}
     foreach ($arch in $architectures) {
         $platform=$arch
-        & msbuild MpcVideoRenderer.sln /nologo /m /nr:false /p:Configuration=Release "/p:Platform=$platform" "/p:NasmPath=$nasmExecutable" /v:minimal
+        $compilerArgs = @()
+        if ($MsvcVersion) { $compilerArgs += "/p:VCToolsVersion=$MsvcVersion" }
+        & msbuild MpcVideoRenderer.sln /nologo /m /nr:false /p:Configuration=Release "/p:Platform=$platform" "/p:NasmPath=$nasmExecutable" /v:minimal @compilerArgs
         if ($LASTEXITCODE -ne 0) { throw "$arch renderer build failed." }
     }
     $metadata=Get-Content '_bin\source-version.json' -Raw | ConvertFrom-Json
