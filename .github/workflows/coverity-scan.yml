@@ -46,6 +46,23 @@ jobs:
           git fetch --no-tags upstream master
           if ($LASTEXITCODE -ne 0) { throw 'Upstream fetch failed' }
 
+      - name: Verify gzip archive support
+        shell: pwsh
+        run: |
+          $probe = Join-Path $env:RUNNER_TEMP 'coverity-gzip-probe'
+          $archive = "$probe.tar.gz"
+          try {
+            New-Item -ItemType Directory -Force -Path $probe | Out-Null
+            Set-Content -LiteralPath (Join-Path $probe 'probe.txt') -Value 'Coverity archive check'
+            & tar.exe -czf $archive -C $probe probe.txt
+            if ($LASTEXITCODE -ne 0) { throw 'Runner tar does not support gzip archive creation' }
+            & tar.exe -tzf $archive
+            if ($LASTEXITCODE -ne 0) { throw 'Runner could not read the gzip test archive' }
+          } finally {
+            Remove-Item -LiteralPath $probe -Recurse -Force -ErrorAction SilentlyContinue
+            Remove-Item -LiteralPath $archive -Force -ErrorAction SilentlyContinue
+          }
+
       - name: Download Coverity Build Tool
         shell: pwsh
         env:
@@ -86,8 +103,8 @@ jobs:
           COVERITY_SCAN_PROJECT_ID: ${{ vars.COVERITY_SCAN_PROJECT_ID }}
         run: |
           if ($env:COVERITY_SCAN_PROJECT_ID -notmatch '^\d+$') { throw 'Set COVERITY_SCAN_PROJECT_ID to the numeric Coverity project ID.' }
-          $archive = Join-Path $env:RUNNER_TEMP 'videorenderer-coverity.tar.xz'
-          & tar.exe -cJf $archive -C $env:RUNNER_TEMP cov-int
+          $archive = Join-Path $env:RUNNER_TEMP 'videorenderer-coverity.tar.gz'
+          & tar.exe -czf $archive -C $env:RUNNER_TEMP cov-int
           if ($LASTEXITCODE -ne 0) { throw 'Capture compression failed' }
           Write-Host "Archive bytes: $((Get-Item -LiteralPath $archive).Length)"
           $version = (git rev-parse --short=12 HEAD).Trim()
