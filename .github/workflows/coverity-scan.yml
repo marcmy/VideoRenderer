@@ -87,13 +87,15 @@ jobs:
           if (!$vs) { throw 'Visual Studio 2022 not found' }
           $root = Join-Path $vs 'VC\Tools\MSVC'
           $toolset = Get-ChildItem -LiteralPath $root -Directory | Where-Object Name -like "$version.*" | Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
-          if (!$toolset -and $version -eq '14.40') {
+          $mfcReady = $toolset -and (Test-Path -LiteralPath (Join-Path $toolset.FullName 'atlmfc\include\afxwin.h')) -and (Test-Path -LiteralPath (Join-Path $toolset.FullName 'atlmfc\lib\x64\uafxcw.lib'))
+          if ((!$toolset -or !$mfcReady) -and $version -eq '14.40') {
             $installer = Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'Microsoft Visual Studio\Installer\setup.exe'
-            $process = Start-Process -FilePath $installer -ArgumentList @('modify', '--installPath', ('"' + $vs + '"'), '--add', 'Microsoft.VisualStudio.Component.VC.14.40.17.10.x86.x64', '--add', 'Microsoft.VisualStudio.Component.VC.14.40.17.10.ATL', '--quiet', '--norestart') -Wait -PassThru
+            $process = Start-Process -FilePath $installer -ArgumentList @('modify', '--installPath', ('"' + $vs + '"'), '--add', 'Microsoft.VisualStudio.Component.VC.14.40.17.10.x86.x64', '--add', 'Microsoft.VisualStudio.Component.VC.14.40.17.10.ATL', '--add', 'Microsoft.VisualStudio.Component.VC.14.40.17.10.MFC', '--quiet', '--norestart') -Wait -PassThru
             if ($process.ExitCode -notin @(0, 3010)) { throw "MSVC installer failed: $($process.ExitCode)" }
             $toolset = Get-ChildItem -LiteralPath $root -Directory | Where-Object Name -like "$version.*" | Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
           }
           if (!$toolset) { throw "Requested MSVC $version not installed" }
+          if (!(Test-Path -LiteralPath (Join-Path $toolset.FullName 'atlmfc\include\afxwin.h')) -or !(Test-Path -LiteralPath (Join-Path $toolset.FullName 'atlmfc\lib\x64\uafxcw.lib'))) { throw "MFC headers or static x64 libraries missing for MSVC $($toolset.Name)" }
           Write-Host "Selected MSVC $($toolset.Name)"
           "COVERITY_MSVC_VERSION=$($toolset.Name)" >> $env:GITHUB_ENV
 
