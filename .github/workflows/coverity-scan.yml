@@ -1,0 +1,111 @@
+name: Coverity Scan
+
+on:
+  schedule:
+    - cron: '41 4 * * 1' # Weekly, UTC
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: coverity-scan
+  cancel-in-progress: false
+
+jobs:
+  coverity_scan:
+    name: Scan
+    if: github.repository == 'marcmy/VideoRenderer' && github.ref == 'refs/heads/master'
+    runs-on: windows-2022
+    timeout-minutes: 90
+    environment:
+      name: coverity-scan
+      deployment: false
+    permissions:
+      contents: read
+    env:
+      COVERITY_PROJECT: marcmy/VideoRenderer
+    steps:
+      - name: Check Coverity project ID
+        shell: pwsh
+        env:
+          COVERITY_SCAN_PROJECT_ID: ${{ vars.COVERITY_SCAN_PROJECT_ID }}
+        run: |
+          if ($env:COVERITY_SCAN_PROJECT_ID -notmatch '^\d+$') { throw 'Set COVERITY_SCAN_PROJECT_ID repository variable first.' }
+
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: recursive
+          fetch-depth: 0
+
+      - name: Fetch upstream version history
+        shell: pwsh
+        run: |
+          git remote add upstream https://github.com/Aleksoid1978/VideoRenderer.git
+          git fetch --no-tags upstream master
+          if ($LASTEXITCODE -ne 0) { throw 'Upstream fetch failed' }
+
+      - name: Download Coverity Build Tool
+        shell: pwsh
+        env:
+          COVERITY_SCAN_TOKEN: ${{ secrets.COVERITY_SCAN_TOKEN }}
+          COVERITY_SCAN_EMAIL: ${{ secrets.COVERITY_SCAN_EMAIL }}
+        run: |
+          if (!$env:COVERITY_SCAN_TOKEN -or !$env:COVERITY_SCAN_EMAIL) { throw 'Configure both Coverity secrets first.' }
+          $archive = Join-Path $env:RUNNER_TEMP 'coverity.zip'
+          $root = Join-Path $env:RUNNER_TEMP 'coverity'
+          & curl.exe --fail --silent --show-error --location --retry 3 --data-urlencode "token=$env:COVERITY_SCAN_TOKEN" --data-urlencode "project=$env:COVERITY_PROJECT" --output $archive https://scan.coverity.com/download/cxx/win64
+          if ($LASTEXITCODE -ne 0) { throw 'Coverity download failed' }
+          Expand-Archive -LiteralPath $archive -DestinationPath $root
+          $tool = Get-ChildItem -LiteralPath $root -Recurse -File -Filter cov-build.exe | Select-Object -First 1
+          if (!$tool) { throw 'cov-build.exe was not found in the archive' }
+          "COVERITY_BIN=$($tool.DirectoryName)" >> $env:GITHUB_ENV
+
+      - name: Capture x64 renderer build
+        shell: pwsh
+        run: |
+          $vswhere = Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'Microsoft Visual Studio\Installer\vswhere.exe'
+          $vs = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1
+          if (!$vs) { throw 'Visual Studio C++ tools not found' }
+          Import-Module (Join-Path $vs 'Common7\Tools\Microsoft.VisualStudio.DevShell.dll')
+          Enter-VsDevShell -VsInstallPath $vs -SkipAutomaticLocation -DevCmdArguments '-arch=x64 -host_arch=x64'
+          & (Join-Path $env:COVERITY_BIN 'cov-configure.exe') --msvc
+          if ($LASTEXITCODE -ne 0) { throw 'Coverity compiler configuration failed' }
+          $pwsh = (Get-Command pwsh.exe -ErrorAction Stop).Source
+          & (Join-Path $env:COVERITY_BIN 'cov-build.exe') --dir cov-int $pwsh -NoLogo -NoProfile -File dev.ps1 build -Architecture x64 -Flavor auto
+          if ($LASTEXITCODE -ne 0) { throw 'Coverity capture failed' }
+          if (!(Test-Path -LiteralPath cov-int/build-log.txt)) { throw 'Coverity capture log missing' }
+
+      - name: Compress and submit capture
+        shell: pwsh
+        env:
+          COVERITY_SCAN_TOKEN: ${{ secrets.COVERITY_SCAN_TOKEN }}
+          COVERITY_SCAN_EMAIL: ${{ secrets.COVERITY_SCAN_EMAIL }}
+          COVERITY_SCAN_PROJECT_ID: ${{ vars.COVERITY_SCAN_PROJECT_ID }}
+        run: |
+          if ($env:COVERITY_SCAN_PROJECT_ID -notmatch '^\d+$') { throw 'Set COVERITY_SCAN_PROJECT_ID to the numeric Coverity project ID.' }
+          $archive = Join-Path $env:RUNNER_TEMP 'videorenderer-coverity.tar.xz'
+          & tar.exe -cJf $archive cov-int
+          if ($LASTEXITCODE -ne 0) { throw 'Capture compression failed' }
+          Write-Host "Archive bytes: $((Get-Item -LiteralPath $archive).Length)"
+          $version = (git rev-parse --short=12 HEAD).Trim()
+          $api = "https://scan.coverity.com/projects/$env:COVERITY_SCAN_PROJECT_ID/builds"
+          $response = Join-Path $env:RUNNER_TEMP 'coverity-init.json'
+          try {
+            & curl.exe --fail --silent --show-error --data-urlencode "version=$version" --data-urlencode "description=master x64 MSVC" --data-urlencode "email=$env:COVERITY_SCAN_EMAIL" --data-urlencode "token=$env:COVERITY_SCAN_TOKEN" --data-urlencode "file_name=$([IO.Path]::GetFileName($archive))" --output $response "$api/init"
+            if ($LASTEXITCODE -ne 0) { throw 'Coverity initialization failed' }
+            $build = Get-Content -LiteralPath $response -Raw | ConvertFrom-Json
+            $url = [string]$build.url
+            if ($url -notmatch '^https://') { throw 'Invalid cloud upload URL' }
+            Write-Output "::add-mask::$url"
+            $id = [string]$build.build_id
+            if ($id -notmatch '^\d+$') { throw 'Invalid Coverity build ID' }
+            & curl.exe --fail --silent --show-error --request PUT --header 'Content-Type: application/json' --upload-file $archive --output NUL $url
+            if ($LASTEXITCODE -ne 0) { throw 'Coverity cloud upload failed' }
+            & curl.exe --fail --silent --show-error --request PUT --data-urlencode "token=$env:COVERITY_SCAN_TOKEN" --output NUL "$api/$id/enqueue"
+            if ($LASTEXITCODE -ne 0) { throw 'Coverity enqueue failed' }
+            Write-Host "Coverity build $id enqueued for analysis."
+          } finally {
+            Remove-Item -LiteralPath $response -Force -ErrorAction SilentlyContinue
+          }
