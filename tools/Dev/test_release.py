@@ -173,6 +173,55 @@ class PublicationTests(unittest.TestCase):
         find.assert_not_called()
 
 
+class SourceAnchorTests(unittest.TestCase):
+    sha = 'a'*40
+    ref = 'refs/tags/dependency-source-' + sha
+
+    def refs(self, sha=None, kind='commit'):
+        return json.dumps([{'ref':self.ref,'object':{'type':kind,'sha':sha or self.sha}}]).encode()
+
+    def test_creates_and_verifies_exact_tag(self):
+        with patch.object(dependencies.subprocess,'check_output',side_effect=[b'[]',self.refs()]) as read, \
+             patch.object(dependencies.subprocess,'run',return_value=subprocess.CompletedProcess([],0)) as write:
+            self.assertEqual(dependencies.ensure_source_anchor(self.sha),self.ref)
+        self.assertEqual(read.call_count,2)
+        self.assertIn('repos/'+dependencies.SOURCE_REPO+'/git/refs',write.call_args.args[0])
+        self.assertEqual(json.loads(write.call_args.kwargs['input']),{'ref':self.ref,'sha':self.sha})
+
+    def test_existing_exact_tag_is_idempotent(self):
+        with patch.object(dependencies.subprocess,'check_output',return_value=self.refs()), \
+             patch.object(dependencies.subprocess,'run') as write:
+            self.assertEqual(dependencies.ensure_source_anchor(self.sha),self.ref)
+        write.assert_not_called()
+
+    def test_wrong_target_or_annotated_tag_fails_closed(self):
+        for refs in (self.refs('b'*40),self.refs(kind='tag')):
+            with patch.object(dependencies.subprocess,'check_output',return_value=refs), \
+                 patch.object(dependencies.subprocess,'run') as write, \
+                 self.assertRaisesRegex(ValueError,'never replace'):
+                dependencies.ensure_source_anchor(self.sha)
+            write.assert_not_called()
+
+    def test_concurrent_identical_creation_is_safe(self):
+        with patch.object(dependencies.subprocess,'check_output',side_effect=[b'[]',self.refs()]), \
+             patch.object(dependencies.subprocess,'run',return_value=subprocess.CompletedProcess(['gh'],1)):
+            self.assertEqual(dependencies.ensure_source_anchor(self.sha),self.ref)
+
+    def test_unverified_creation_never_succeeds(self):
+        for status,error in ((0,ValueError),(1,subprocess.CalledProcessError)):
+            with patch.object(dependencies.subprocess,'check_output',side_effect=[b'[]',b'[]']), \
+                 patch.object(dependencies.subprocess,'run',return_value=subprocess.CompletedProcess(['gh'],status)), \
+                 self.assertRaises(error):
+                dependencies.ensure_source_anchor(self.sha)
+
+    def test_invalid_ref_rejected_before_network(self):
+        with patch.object(dependencies.subprocess,'check_output') as read, \
+             patch.object(dependencies.subprocess,'run') as write, self.assertRaises(ValueError):
+            dependencies.ensure_source_anchor('master')
+        read.assert_not_called()
+        write.assert_not_called()
+
+
 class DependencyApprovalTests(unittest.TestCase):
     def setUp(self):
         self.fixture=tempfile.TemporaryDirectory(prefix='mpcvr-source-approval-test-')
@@ -217,13 +266,15 @@ class DependencyApprovalTests(unittest.TestCase):
 
     def test_grant_pins_every_checkout_and_builder_with_guarded_file_update(self):
         current={'sha':'existing-workflow-blob','content':base64.b64encode(self.template.replace('__APPROVED_SOURCE_REF__',self.approved).encode()).decode()}
-        with patch.object(dependencies.subprocess,'run') as write, \
+        with patch.object(dependencies,'ensure_source_anchor') as anchor, \
+             patch.object(dependencies.subprocess,'run') as write, \
              patch.object(dependencies.subprocess,'check_output',side_effect=[
                  (self.candidate+'\n').encode(),b'',b'{"sha":"main-snapshot"}',
                  json.dumps(current).encode(),b'[]',b'{"commit":{"sha":"approved-config"}}']) as read:
             write.return_value.returncode=0
             tag=dependencies.approve_workflow(self.candidate)
-        self.assertEqual(write.call_count,2) # Source existence, then immutable tag POST.
+        anchor.assert_called_once_with(self.candidate)
+        self.assertEqual(write.call_count,2) # Source existence, then immutable grant tag POST.
         body=json.loads(read.call_args.kwargs['input'])
         rendered=base64.b64decode(body['content']).decode()
         self.assertEqual(body['sha'],current['sha'])
@@ -247,21 +298,25 @@ class DependencyApprovalTests(unittest.TestCase):
         tag='dependency-source-'+self.candidate+'-'+hashlib.sha256(rendered.encode()).hexdigest()[:16]
         refs=[{'ref':'refs/tags/'+tag,
                'object':{'type':'commit','sha':'approved-config'}}]
-        with patch.object(dependencies.subprocess,'run') as write, \
+        with patch.object(dependencies,'ensure_source_anchor') as anchor, \
+             patch.object(dependencies.subprocess,'run') as write, \
              patch.object(dependencies.subprocess,'check_output',side_effect=[
                  (self.candidate+'\n').encode(),b'',b'{"sha":"main-snapshot"}',json.dumps(current).encode(),
                  json.dumps(refs).encode(),json.dumps(current).encode()]):
             self.assertEqual(dependencies.approve_workflow(self.candidate),tag)
+        anchor.assert_called_once_with(self.candidate)
         self.assertEqual(write.call_count,1) # Read-only source existence check only.
         previous={'sha':'existing-blob','content':base64.b64encode(self.template.replace('__APPROVED_SOURCE_REF__',self.approved).encode()).decode()}
-        with patch.object(dependencies.subprocess,'run') as write, \
+        with patch.object(dependencies,'ensure_source_anchor') as anchor, \
+             patch.object(dependencies.subprocess,'run') as write, \
              patch.object(dependencies.subprocess,'check_output',side_effect=[
                  (self.candidate+'\n').encode(),b'',b'{"sha":"main-snapshot"}',
                  json.dumps(previous).encode(),b'[]',subprocess.CalledProcessError(1,['gh'])]), \
              self.assertRaises(subprocess.CalledProcessError):
             dependencies.approve_workflow(self.candidate)
         self.assertEqual(write.call_count,1) # No tag after a conflicting workflow update.
-        with patch.object(dependencies.subprocess,'run') as write, \
+        with patch.object(dependencies,'ensure_source_anchor') as anchor, \
+             patch.object(dependencies.subprocess,'run') as write, \
              patch.object(dependencies.subprocess,'check_output',side_effect=[
                  (self.candidate+'\n').encode(),b'',b'{"sha":"main-snapshot"}',json.dumps(current).encode(),
                  json.dumps(refs).encode(),json.dumps(previous).encode()]), \

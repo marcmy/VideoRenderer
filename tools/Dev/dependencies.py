@@ -65,6 +65,40 @@ def preserve_action_pins(template, current):
         raise ValueError('Dependency workflow action set differs from its reviewed template')
     return ACTION_REFERENCE.sub(lambda match: match[1] + match[2] + '@' + ''.join(pins[match[2]]), template)
 
+def ensure_source_anchor(source_ref):
+    """Keep a reviewed source reachable after its review branch is deleted.
+
+    This is a maintainer-only operation in SOURCE_REPO, not a publication
+    grant. Never move an existing tag or use it in place of the exact SHA.
+    """
+    if not re.fullmatch(r'[0-9a-f]{40}', source_ref):
+        raise ValueError('Source anchor requires an exact lowercase commit SHA')
+    ref = 'refs/tags/dependency-source-' + source_ref
+    endpoint = f'repos/{SOURCE_REPO}/git/matching-refs/tags/dependency-source-{source_ref}'
+
+    def verify():
+        refs = json.loads(subprocess.check_output(['gh','api',endpoint]))
+        exact = [entry for entry in refs if entry['ref'] == ref]
+        if not exact:
+            return False
+        if len(exact) != 1 or exact[0]['object'].get('type') != 'commit' or exact[0]['object'].get('sha') != source_ref:
+            raise ValueError('Conflicting source anchor; never replace it')
+        return True
+
+    if not verify():
+        body = {'ref':ref,'sha':source_ref}
+        result = subprocess.run(['gh','api','--method','POST',f'repos/{SOURCE_REPO}/git/refs',
+                                 '--input','-'],input=json.dumps(body).encode(),capture_output=True)
+        # Verify persistence even on success; a concurrent identical creation
+        # is safe, but a different target or missing tag must fail closed.
+        if not verify():
+            if result.returncode:
+                raise subprocess.CalledProcessError(result.returncode,result.args,
+                                                    output=result.stdout,stderr=result.stderr)
+            raise ValueError('Source anchor creation could not be verified')
+    return ref
+
+
 def approve_workflow(source_ref):
     """Maintainer operation: commit one reviewed source/recipe grant, then dispatch.
 
@@ -82,6 +116,7 @@ def approve_workflow(source_ref):
     approved_commit = json.loads(subprocess.check_output(['gh','api',f'repos/{REPO}/commits/main']))['sha']
     current = json.loads(subprocess.check_output(['gh','api',endpoint+'?ref='+approved_commit]))
     content = preserve_action_pins(template,base64.b64decode(current['content']).decode()).replace('__APPROVED_SOURCE_REF__',source_ref)
+    ensure_source_anchor(source_ref)
     # Action maintenance can approve a new configuration for the same source,
     # without moving the older approval tag or invalidating running requests.
     tag = 'dependency-source-' + source_ref + '-' + hashlib.sha256(content.encode()).hexdigest()[:16]
