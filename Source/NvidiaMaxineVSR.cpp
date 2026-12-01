@@ -1102,6 +1102,13 @@ struct CNvidiaMaxineVSR::Impl
 			L"nvonnxparser_10.dll",
 		};
 
+		// The search covers every PATH entry. Use the non-throwing overload so an
+		// unreadable entry (a drive with no media, an offline share, access
+		// denied) is skipped like a missing one instead of throwing.
+		const auto IsFile = [](const std::filesystem::path& path) {
+			std::error_code error;
+			return std::filesystem::is_regular_file(path, error);
+		};
 		const auto featureName = frameGeneration ? L"nvVFXVideoFrameGeneration.dll" : L"nvVFXVideoSuperRes.dll";
 		for (const auto& directory : GetRuntimeSearchDirectories()) {
 			const std::filesystem::path base(directory);
@@ -1113,18 +1120,18 @@ struct CNvidiaMaxineVSR::Impl
 
 			// Core-only/older Maxine installations expose NvVFX_CreateEffect but
 			// cannot create the modern VideoSuperRes selector. Skip them.
-			if (!std::filesystem::is_regular_file(imagePath)
-					|| !std::filesystem::is_regular_file(effectsPath)
-					|| !std::filesystem::is_regular_file(ngxRuntimePath)
-					|| (!frameGeneration && !std::filesystem::is_regular_file(ngxVsrPath))
-					|| !std::filesystem::is_regular_file(featurePath)) {
+			if (!IsFile(imagePath)
+					|| !IsFile(effectsPath)
+					|| !IsFile(ngxRuntimePath)
+					|| (!frameGeneration && !IsFile(ngxVsrPath))
+					|| !IsFile(featurePath)) {
 				continue;
 			}
 
 			std::vector<HMODULE> dependencies;
 			auto LoadDependency = [&](const wchar_t* filename, bool required) {
 				const auto dependencyPath = base / filename;
-				if (!std::filesystem::is_regular_file(dependencyPath)) {
+				if (!IsFile(dependencyPath)) {
 					return !required;
 				}
 				HMODULE module = LoadRuntimeLibrary(directory, filename);
