@@ -14,7 +14,7 @@ Status values:
 ## Fixed
 
 | CID | Location | Fix |
-|-----|----------|-----|
+| --- | --- | --- |
 | 1690606 | `Source/VideoRenderer.cpp` `SetWindowPosition` | `MONITORINFO mi = { mi.cbSize = sizeof(mi) }` read `mi` in its own initializer; now `{ sizeof(mi) }`. |
 | 1690547 | `Source/SubPic/XySubPicQueueImpl.h` `m_llSubId` | Written by `Invalidate()` and `LookupSubPic()` on different threads with no lock; a 64-bit store can tear in the 32-bit build and falsely match the provider's subtitle ID (stale subtitle). Now `std::atomic<ULONGLONG>`. |
 | (none) | `Source/DXVA2VP.cpp` `InitVideoProcessor` | `guids` from `GetVideoProcessorDeviceGuids()` leaked when the test input surface failed. Not reported by Coverity; found while checking CID 1690569. |
@@ -34,7 +34,7 @@ project settings.
 ## False positives / intentional (read and confirmed)
 
 | CID | Location | Reason |
-|-----|----------|--------|
+| --- | --- | --- |
 | 1690569 | `Source/DXVA2VP.cpp` `InitVideoProcessor` | "Copy-paste error" flags the AMD and Nvidia `NominalRange` hacks, which are deliberately different per vendor (see the driver notes in the comments). |
 | 1690621, 1690637 | `Source/SettingsDialogTheme.cpp` `InitializeSettingsDialogTheme` | `DialogTheme` is held by `unique_ptr` until the subclass is installed, then `release()`d; `DialogProc` deletes it on `WM_NCDESTROY`, after child windows (which also reference it) are gone. Every early return before that frees it via the `unique_ptr`. |
 | 1690597, 1690633 | `Source/RifeVideoRenderer.inl` `FeatureHotkeyProc`, `CallFeatureHotkeyRenderer` | Deliberate unlock/call/relock so renderer locks never nest inside the hotkey lock. `busy` is only modified while the mutex is held; `hook` is copied before unlocking. |
@@ -46,7 +46,7 @@ project settings.
 First-party reports only; 28 more are in `external/BaseClasses`.
 
 | CID | Location | Verdict |
-|-----|----------|---------|
+| --- | --- | --- |
 | 1690547 | `Source/SubPic/XySubPicQueueImpl.cpp` `Invalidate` | Fixed (see above). A lost reset when `Invalidate` races a render remains possible; closing it would mean holding `m_csLock` across `RenderTo`, which risks blocking or re-entrancy through the provider. |
 | 1690636 | `Source/VideoRenderer.cpp` `OnWindowMove` | **Real, deferred.** Runs `UpdateDisplayInfo()` (writes `m_DisplayConfig`, `m_bPrimaryDisplay`) on the UI thread without `m_RendererLock`, while `CDX11VideoProcessor::InitSwapChain` can call it from other threads. Proposed fix: take `m_RendererLock` around the `m_hMon` update, `UpdateDisplayInfo()` and `UpdateStatsByDisplay()`. Not applied: that newly takes the renderer lock on the UI thread for every monitor change in DX9 mode, and the `WM_MOVE` handler already works around a DX9 cross-thread freeze. Needs testing on Windows (DX9 and DX11, windowed and exclusive, moving between monitors). `OnDisplayModeChange` has the same shape. |
 | 1690536 | `Source/VideoRenderer.cpp` `Flt_GetBin` | Benign. Unlocked `m_State` read only decides whether to call `Redraw()`, which locks. |
