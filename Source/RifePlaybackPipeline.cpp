@@ -1384,7 +1384,10 @@ struct CRifePlaybackPipeline::Impl
         const auto root = LocalAppDataRoot();
         const auto model = root / L"models" / RifeModelFileName(key.model);
         const auto cache = root / L"cache";
-        if (key.model != RIFE_MODEL_MAXINE && (root.empty() || !std::filesystem::exists(model))) {
+        // Non-throwing overload: this runs on the worker thread, where an exception from an unreadable
+        // %LOCALAPPDATA% (access denied, offline redirected folder) would terminate the player.
+        std::error_code modelError;
+        if (key.model != RIFE_MODEL_MAXINE && (root.empty() || !std::filesystem::exists(model, modelError))) {
             state->status = std::format(L"RIFE {} model is not installed", RifeModelDisplayName(key.model));
             state->retryAfterTick.store(GetTickCount64() + kRuntimeRetryDelayMs,
                 std::memory_order_release);

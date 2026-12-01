@@ -371,14 +371,20 @@ struct CNvidiaFrameInterpolation::Impl
 			return false;
 		}
 
+		// Non-throwing overload: an unreadable search directory is skipped like
+		// a missing one instead of throwing out of initialization.
+		const auto IsFile = [](const std::filesystem::path& path) {
+			std::error_code error;
+			return std::filesystem::is_regular_file(path, error);
+		};
 		for (const auto& directory : GetRuntimeSearchDirectories()) {
 			const auto runtimePath = std::filesystem::path(directory) / L"NvOFFRUC.dll";
-			if (!std::filesystem::is_regular_file(runtimePath)) {
+			if (!IsFile(runtimePath)) {
 				continue;
 			}
 
 			const auto cudaPath = std::filesystem::path(directory) / L"cudart64_110.dll";
-			if (std::filesystem::is_regular_file(cudaPath)) {
+			if (IsFile(cudaPath)) {
 				hCudaRuntime = LoadLibraryExW(cudaPath.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
 			}
 			hRuntime = LoadLibraryExW(runtimePath.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);

@@ -459,6 +459,7 @@ HRESULT CDXVA2VP::InitVideoProcessor(
 	);
 	if (FAILED(hr)) {
 		DLog(L"CDXVA2VP::InitVideoProcessor() : Create test input surface failed with error {}", HR2Str(hr));
+		CoTaskMemFree(guids);
 		return hr;
 	}
 
