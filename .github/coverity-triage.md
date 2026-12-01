@@ -18,6 +18,7 @@ Status values:
 | 1690606 | `Source/VideoRenderer.cpp` `SetWindowPosition` | `MONITORINFO mi = { mi.cbSize = sizeof(mi) }` read `mi` in its own initializer; now `{ sizeof(mi) }`. |
 | 1690547 | `Source/SubPic/XySubPicQueueImpl.h` `m_llSubId` | Written by `Invalidate()` and `LookupSubPic()` on different threads with no lock; a 64-bit store can tear in the 32-bit build and falsely match the provider's subtitle ID (stale subtitle). Now `std::atomic<ULONGLONG>`. |
 | (none) | `Source/SubPic/SubPicQueueImpl.cpp` `CSubPicQueueNoThread::LookupSubPic` | Found while reviewing CID 1690616. When `AllocDynamic()` failed, it returned `false` while still holding the subtitle provider's lock taken by `pSubPicProvider->Lock()`, so the next `Lock()` from another thread (e.g. the subtitle source) blocked forever. Now unlocks before returning. |
+| 1690617, 1690746, 1690747 (and related) | `Source/RifePlaybackPipeline.cpp`, `Source/NvidiaMaxineVSR.cpp`, `Source/NvidiaFrameInterpolation.cpp` | Found while reviewing the uncaught-exception reports. Nine `std::filesystem::exists` / `is_regular_file` calls used the throwing overloads. Maxine probes every `PATH` entry, so a stale entry (a drive with no media, an offline share, access denied) threw `filesystem_error`; in the RIFE worker thread (`WorkerMain` -> `EnsureRuntimeBuild`, no `try`) that calls `std::terminate` and kills the player. Now the `error_code` overloads; an error counts as "not present". |
 | (none) | `Source/DXVA2VP.cpp` `InitVideoProcessor` | `guids` from `GetVideoProcessorDeviceGuids()` leaked when the test input surface failed. Not reported by Coverity; found while checking CID 1690569. |
 
 ## Third-party (exclude, do not patch)
@@ -70,6 +71,26 @@ clears ownership so the destructor does not unlock again.
 | 1690624 | `Source/RifePlaybackPipeline.cpp` `ProcessPairJob` | `nvofLock` is per iteration. The try-lock path either unlocks at once (NVOF not started) or holds it across `GenerateRife` and unlocks in the `nvofStarted` branch; the contended path move-assigns a new lock and unlocks it. Each `unlock()` is on an owned lock. |
 | 1690597 | `Source/RifeVideoRenderer.inl` `FeatureHotkeyProc` | Intentional unlock/call/relock in `CallFeatureHotkeyRenderer`, then one final `unlock()` (see above). |
 
+## Uncaught exception (reviewed 2026-12-01)
+
+The RIFE sources never `throw`; the runtime is a C-interface DLL and Maxine
+catches its own exceptions. Apart from the filesystem calls fixed above, the
+reports are allocation failure (or a theoretical `std::system_error` from
+`std::mutex`) reaching a destructor, a `noexcept` function or a thread entry
+point. Every `std::thread::join()` is guarded by `joinable()`, and the RIFE
+pipeline is only destroyed by the renderer, never from its own threads.
+Eleven more reports are in MSVC/ATL headers.
+
+| CID | Location | What can throw |
+| --- | --- | --- |
+| 1690617, 1690746, 1690747 | `Source/RifePlaybackPipeline.cpp` `WorkerMain` | `std::filesystem::exists` (fixed above); otherwise allocation only. |
+| 1690603, 1690733 | `Source/RifePlaybackPipeline.cpp` `InferenceWorkerMain` | Allocation only. |
+| 1690593, 1690604 | `Source/RifePlaybackPipeline.cpp` `Reset`, `Suspend` (`noexcept`) | `std::mutex` locks, atomics and dropping a queue. |
+| 1690563 | `Source/RifePlaybackPipeline.cpp` `~Impl` | Guarded joins; allocation only. |
+| 1690592 | `Source/VideoRenderer.cpp` `~CMpcVideoRenderer` | Hotkey unregistration (mutex), guarded presenter join, releases. |
+| 1690740 | `Source/NvidiaMaxineVSR.cpp` `~CNvidiaMaxineVSR` | `UnloadRuntime()`; its model-loader join is guarded. |
+| 1690745 | `Source/DX11VideoProcessor.cpp` `~CDX11VideoProcessor` | Display config and HDR restore through Win32 calls; allocation only. |
+
 ## Not yet reviewed
 
 - Out-of-bounds reports in `CopySample` (1690542, 1690575, 1690589, 1690629),
@@ -77,8 +98,4 @@ clears ownership so the destructor does not unlock again.
   untrusted divisor in `DX11VideoProcessor::InitMediaType` (1690739),
   `Source/VideoProcessor.cpp` `Release` (1690620), and
   `NvidiaMaxineVSR::Process` dead code (1690730).
-- Uncaught exceptions in `RifePlaybackPipeline.cpp` thread entry points and
-  destructors (1690563, 1690593, 1690603, 1690604, 1690617, 1690733, 1690746,
-  1690747) and other destructors (1690592, 1690740, 1690745). These only
-  throw on allocation or thread-creation failure.
 - Low-impact "Unused value" and copy/move performance reports.
