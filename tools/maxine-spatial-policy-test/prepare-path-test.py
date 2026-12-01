@@ -77,8 +77,8 @@ void require(bool ok, const char* why) { if (!ok) throw std::runtime_error(why);
 int main() {
     try {
         int cases=0;
-        // Raw input keeps the portrait resolution-class policy. RIFE input is
-        // already presentation-oriented and must match the fitted rectangle.
+        // Full-size RIFE input takes the same resolution-class target as raw
+        // (paused) playback, so pausing never switches Maxine on or off.
         for (int rotation : {0,180}) {
             CDX11VideoProcessor renderer; renderer.m_iRotation=rotation;
             CSize paused, playing; bool up=false;
@@ -89,8 +89,8 @@ int main() {
                     "RIFE anamorphic Maxine path was ineligible");
             std::cout << "Anamorphic targets: raw " << paused.cx << 'x' << paused.cy
                       << ", RIFE " << playing.cx << 'x' << playing.cy << '\n';
-            require(paused==CSize{1080,1865} && playing==CSize{630,1080},
-                    "RIFE Match output must use the fitted player rectangle");
+            require(paused==CSize{1080,1865} && playing==paused,
+                    "Full-size RIFE Match output must match the paused target");
             ++cases;
         }
         // Quarter turns require targets in each actual input's orientation.
@@ -102,9 +102,10 @@ int main() {
             CSize raw, oriented; bool up=false;
             require(renderer.GetMaxineVSRTargetSize({608,1080},raw,up)
                     && raw==CSize{1920,1080}, "Raw rotation target changed");
-            require(!renderer.GetMaxineVSRTargetSizeForInput({608,1080},
+            require(renderer.GetMaxineVSRTargetSizeForInput({608,1080},
                     renderer.GetRifeSourceContentSize(),true,oriented,up)
-                    && !up, "Full-size rotated RIFE input must not be upscaled for a smaller output");
+                    && up && oriented==CSize{1080,1920},
+                    "Full-size rotated RIFE input must take the paused target, oriented");
             ++cases;
         }
         // Ordinary landscape and already-portrait paths retain their targets.
@@ -119,15 +120,12 @@ int main() {
             require(raw==(portrait?CSize{(1080*oversample+50)/100,(1920*oversample+50)/100}
                                   :CSize{(1920*oversample+50)/100,(1080*oversample+50)/100}),
                     "Existing square-pixel oversampling policy changed");
-            const bool eligible = renderer.GetMaxineVSRTargetSizeForInput(fitted,
-                renderer.GetRifeSourceContentSize(),true,oriented,up);
-            const CSize expected{(fitted.Width()*oversample+50)/100,
-                                 (fitted.Height()*oversample+50)/100};
-            const bool needsUpscale = expected.cx > static_cast<int>(renderer.m_srcRectWidth)
-                || expected.cy > static_cast<int>(renderer.m_srcRectHeight);
-            require(eligible==needsUpscale && up==needsUpscale,
-                    "RIFE Match output eligibility ignores actual fitted target");
-            if (eligible) require(oriented==expected, "RIFE oversampling must scale the fitted output");
+            // The reported case: 720x1280 on a 1920x1080 display fits 608x1080,
+            // yet full-size RIFE input upscales to 1080x1920 exactly as paused.
+            require(renderer.GetMaxineVSRTargetSizeForInput(fitted,
+                renderer.GetRifeSourceContentSize(),true,oriented,up) && up,
+                    "Full-size RIFE input must stay eligible when paused playback is");
+            require(oriented==raw, "Full-size RIFE target must match the paused target");
             ++cases;
         }
         // Exact portrait report: display-sized interpolation must not be

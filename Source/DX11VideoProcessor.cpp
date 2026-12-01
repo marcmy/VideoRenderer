@@ -4062,12 +4062,15 @@ bool CDX11VideoProcessor::GetMaxineVSRTargetSizeForInput(const CRect& dstRect, c
 			return false;
 		}
 
-		// RIFE input already has the selected presentation geometry. Match its
-		// enhancement to the fitted video rectangle; applying the portrait source
-		// class rule here would upscale a display-sized image only to shrink it
-		// again. Raw source playback retains its existing resolution-class rule.
-		const CSize presentationSource = sourceAlreadyOriented ? sourceSize : GetRifeSourceContentSize();
-		MaxineSpatialSize baseTarget = sourceAlreadyOriented
+		// RIFE input is already presentation-oriented. At the full source size it
+		// takes the same resolution-class target as raw playback, so paused and
+		// playing frames match: a 720x1280 portrait video on a landscape display
+		// upscales to 1080x1920 either way. A reduced RIFE working size matches
+		// the fitted video rectangle instead; applying the class rule there would
+		// enlarge a display-sized image only to shrink it again.
+		const CSize presentationSource = GetRifeSourceContentSize();
+		const bool fittedTarget = sourceAlreadyOriented && sourceSize != presentationSource;
+		MaxineSpatialSize baseTarget = fittedTarget
 			? MaxineSpatialSize{ static_cast<uint32_t>(dstWidth), static_cast<uint32_t>(dstHeight) }
 			: ResolveMaxineMatchOutputBaseSize(
 			{ static_cast<uint32_t>(std::max<LONG>(0, presentationSource.cx)),

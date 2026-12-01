@@ -127,6 +127,8 @@ Controls the resolution produced by the Maxine upscale pass.
 
 `Match player output` is usually the most practical setting because it avoids generating a much larger frame than the player currently needs.
 
+A video whose orientation differs from the display's keeps its resolution class: on a landscape 1920x1080 display, a 720x1280 portrait video upscales to 1080x1920 and is then reduced to fit, even though it appears at 608x1080. Paused and playing frames use the same target, including through RIFE at Source resolution. A reduced RIFE processing size targets the displayed video size instead.
+
 ### Oversampling
 
 Oversampling is available only when **Output size** is set to **Match player output**.
