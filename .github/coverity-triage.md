@@ -16,6 +16,7 @@ Status values:
 | CID | Location | Fix |
 |-----|----------|-----|
 | 1690606 | `Source/VideoRenderer.cpp` `SetWindowPosition` | `MONITORINFO mi = { mi.cbSize = sizeof(mi) }` read `mi` in its own initializer; now `{ sizeof(mi) }`. |
+| 1690547 | `Source/SubPic/XySubPicQueueImpl.h` `m_llSubId` | Written by `Invalidate()` and `LookupSubPic()` on different threads with no lock; a 64-bit store can tear in the 32-bit build and falsely match the provider's subtitle ID (stale subtitle). Now `std::atomic<ULONGLONG>`. |
 | (none) | `Source/DXVA2VP.cpp` `InitVideoProcessor` | `guids` from `GetVideoProcessorDeviceGuids()` leaked when the test input surface failed. Not reported by Coverity; found while checking CID 1690569. |
 
 ## Third-party (exclude, do not patch)
@@ -40,13 +41,23 @@ project settings.
 | 1690552 | `Source/NvidiaMaxineVSR.cpp` `GenerateFrame` | `fail(..., -1)` passes `NVCV_ERR_GENERAL` (-1), a valid `NvCV_Status` value. |
 | 1690750 | `Source/Helper.cpp` `GetVersionStr` | `strcmp` of two macros that are string literals in some build configurations; correct, just constant-foldable. |
 
+## Data races (reviewed 2026-12-01)
+
+First-party reports only; 28 more are in `external/BaseClasses`.
+
+| CID | Location | Verdict |
+|-----|----------|---------|
+| 1690547 | `Source/SubPic/XySubPicQueueImpl.cpp` `Invalidate` | Fixed (see above). A lost reset when `Invalidate` races a render remains possible; closing it would mean holding `m_csLock` across `RenderTo`, which risks blocking or re-entrancy through the provider. |
+| 1690636 | `Source/VideoRenderer.cpp` `OnWindowMove` | **Real, deferred.** Runs `UpdateDisplayInfo()` (writes `m_DisplayConfig`, `m_bPrimaryDisplay`) on the UI thread without `m_RendererLock`, while `CDX11VideoProcessor::InitSwapChain` can call it from other threads. Proposed fix: take `m_RendererLock` around the `m_hMon` update, `UpdateDisplayInfo()` and `UpdateStatsByDisplay()`. Not applied: that newly takes the renderer lock on the UI thread for every monitor change in DX9 mode, and the `WM_MOVE` handler already works around a DX9 cross-thread freeze. Needs testing on Windows (DX9 and DX11, windowed and exclusive, moving between monitors). `OnDisplayModeChange` has the same shape. |
+| 1690536 | `Source/VideoRenderer.cpp` `Flt_GetBin` | Benign. Unlocked `m_State` read only decides whether to call `Redraw()`, which locks. |
+| 1690550 | `Source/VideoRenderer.cpp` `Run` | Benign. Unlocked `m_State` early-out; the Filter Graph Manager serializes state changes and `CBaseVideoRenderer2::Run` re-checks under the filter lock. |
+| 1690548 | `Source/VideoRenderer.cpp` `ReceiveLegacy` | By design. Same unlocked-check-then-revalidate-under-`m_InterfaceLock` pattern as `CBaseRenderer::Receive` (commented in the code). |
+| 1690543 | `Source/RifeVideoRenderer.inl` `Receive` | By design, as above; `m_Stepping` is re-checked under the lock. The unlocked `m_Sets.iRifeMode` read only picks the path for one frame; settings are written under `m_RendererLock` and `SubmitSample` reads them under it. |
+| 1690610, 1690612 | `Source/DX9VideoProcessor.cpp` `Render`, `FillBlack` | Benign. Window geometry is only written by `SetWindowRect()` under `m_RendererLock`, and `Redraw()`/`DoRenderSample()` hold it while rendering. The unlocked fields are UI toggles such as `m_bShowStats` (set by `Flt_SetBool`). |
+| 1690633 | `Source/RifeVideoRenderer.inl` `CallFeatureHotkeyRenderer` | False positive. `busy` is only modified with `g_featureHotkeyMutex` held. |
+
 ## Not yet reviewed
 
-- Data race reports in `Source/VideoRenderer.cpp` (1690536, 1690548, 1690550,
-  1690636), `Source/DX9VideoProcessor.cpp` (1690610, 1690612),
-  `Source/RifeVideoRenderer.inl` `Receive` (1690543) and
-  `Source/SubPic/XySubPicQueueImpl.cpp` (1690547). Need threading review and
-  testing on Windows.
 - Double unlock reports in `Source/SubPic/SubPicQueueImpl.cpp` (1690599,
   1690616, 1690623) and `Source/RifePlaybackPipeline.cpp` (1690624).
 - Out-of-bounds reports in `CopySample` (1690542, 1690575, 1690589, 1690629),
