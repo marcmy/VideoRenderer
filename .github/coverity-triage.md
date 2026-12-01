@@ -17,6 +17,7 @@ Status values:
 | --- | --- | --- |
 | 1690606 | `Source/VideoRenderer.cpp` `SetWindowPosition` | `MONITORINFO mi = { mi.cbSize = sizeof(mi) }` read `mi` in its own initializer; now `{ sizeof(mi) }`. |
 | 1690547 | `Source/SubPic/XySubPicQueueImpl.h` `m_llSubId` | Written by `Invalidate()` and `LookupSubPic()` on different threads with no lock; a 64-bit store can tear in the 32-bit build and falsely match the provider's subtitle ID (stale subtitle). Now `std::atomic<ULONGLONG>`. |
+| (none) | `Source/SubPic/SubPicQueueImpl.cpp` `CSubPicQueueNoThread::LookupSubPic` | Found while reviewing CID 1690616. When `AllocDynamic()` failed, it returned `false` while still holding the subtitle provider's lock taken by `pSubPicProvider->Lock()`, so the next `Lock()` from another thread (e.g. the subtitle source) blocked forever. Now unlocks before returning. |
 | (none) | `Source/DXVA2VP.cpp` `InitVideoProcessor` | `guids` from `GetVideoProcessorDeviceGuids()` leaked when the test input surface failed. Not reported by Coverity; found while checking CID 1690569. |
 
 ## Third-party (exclude, do not patch)
@@ -56,10 +57,21 @@ First-party reports only; 28 more are in `external/BaseClasses`.
 | 1690610, 1690612 | `Source/DX9VideoProcessor.cpp` `Render`, `FillBlack` | Benign. Window geometry is only written by `SetWindowRect()` under `m_RendererLock`, and `Redraw()`/`DoRenderSample()` hold it while rendering. The unlocked fields are UI toggles such as `m_bShowStats` (set by `Flt_SetBool`). |
 | 1690633 | `Source/RifeVideoRenderer.inl` `CallFeatureHotkeyRenderer` | False positive. `busy` is only modified with `g_featureHotkeyMutex` held. |
 
+## Double unlock (reviewed 2026-12-01)
+
+None is a double unlock. Every case uses `std::unique_lock`, whose `unlock()`
+clears ownership so the destructor does not unlock again.
+
+| CID | Location | Lock flow |
+| --- | --- | --- |
+| 1690599 | `Source/SubPic/SubPicQueueImpl.cpp` `CSubPicQueue::Invalidate` | One `unlock()` of `m_mutexQueue`; the nested `lock_guard` on `m_mutexSubpic` is scoped. |
+| 1690616 | `Source/SubPic/SubPicQueueImpl.cpp` `CSubPicQueue::LookupSubPic` | One `unlock()` per `unique_lock` scope. The review found the provider lock leak fixed above (in the no-thread queue). |
+| 1690623 | `Source/SubPic/SubPicQueueImpl.cpp` `EnqueueSubPic` | Condition-variable wait, then one `unlock()`. |
+| 1690624 | `Source/RifePlaybackPipeline.cpp` `ProcessPairJob` | `nvofLock` is per iteration. The try-lock path either unlocks at once (NVOF not started) or holds it across `GenerateRife` and unlocks in the `nvofStarted` branch; the contended path move-assigns a new lock and unlocks it. Each `unlock()` is on an owned lock. |
+| 1690597 | `Source/RifeVideoRenderer.inl` `FeatureHotkeyProc` | Intentional unlock/call/relock in `CallFeatureHotkeyRenderer`, then one final `unlock()` (see above). |
+
 ## Not yet reviewed
 
-- Double unlock reports in `Source/SubPic/SubPicQueueImpl.cpp` (1690599,
-  1690616, 1690623) and `Source/RifePlaybackPipeline.cpp` (1690624).
 - Out-of-bounds reports in `CopySample` (1690542, 1690575, 1690589, 1690629),
   division by zero in `Source/SubPic/DX11SubPic.cpp` (1690559, 1690608),
   untrusted divisor in `DX11VideoProcessor::InitMediaType` (1690739),
