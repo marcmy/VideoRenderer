@@ -696,19 +696,25 @@ void CopyFrameYV12(const UINT lines, BYTE* dst, UINT dst_pitch, const BYTE* src,
 	const UINT chromaheight = lines / 3;
 	const UINT lumaheight = chromaheight * 2;
 
+	// The source stride can be wider than the surface pitch (a decoder that
+	// pads biWidth while the surface is created at the frame width), so copy
+	// at most one destination row, as CopyPlaneAsIs does. Copying a whole
+	// source row would run past the end of the locked surface.
+	const UINT lumasize = std::min<UINT>(src_pitch, dst_pitch);
 	for (UINT y = 0; y < lumaheight; ++y) {
-		memcpy(dst, src, src_pitch);
+		memcpy(dst, src, lumasize);
 		src += src_pitch;
 		dst += dst_pitch;
 	}
 
 	src_pitch /= 2;
 	dst_pitch /= 2;
+	const UINT chromasize = std::min<UINT>(src_pitch, dst_pitch);
 	for (UINT y = 0; y < chromaheight; ++y) {
-		memcpy(dst, src, src_pitch);
+		memcpy(dst, src, chromasize);
 		src += src_pitch;
 		dst += dst_pitch;
-		memcpy(dst, src, src_pitch);
+		memcpy(dst, src, chromasize);
 		src += src_pitch;
 		dst += dst_pitch;
 	}
