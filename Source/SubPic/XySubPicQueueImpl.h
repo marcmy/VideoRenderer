@@ -21,12 +21,16 @@
 
 #pragma once
 
+#include <atomic>
+
 #include "SubPicQueueImpl.h"
 #include "XySubPicProvider.h"
 
 class CXySubPicQueueNoThread : public CSubPicQueueNoThread
 {
-	ULONGLONG m_llSubId;
+	// Written by Invalidate() on the caller's thread and by LookupSubPic() on
+	// the render thread. Atomic so the 64-bit value is never torn on x86.
+	std::atomic<ULONGLONG> m_llSubId;
 
 public:
 	CXySubPicQueueNoThread(ISubPicAllocator* pAllocator, HRESULT* phr);
