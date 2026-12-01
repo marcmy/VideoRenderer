@@ -19,6 +19,7 @@ Status values:
 | 1690547 | `Source/SubPic/XySubPicQueueImpl.h` `m_llSubId` | Written by `Invalidate()` and `LookupSubPic()` on different threads with no lock; a 64-bit store can tear in the 32-bit build and falsely match the provider's subtitle ID (stale subtitle). Now `std::atomic<ULONGLONG>`. |
 | (none) | `Source/SubPic/SubPicQueueImpl.cpp` `CSubPicQueueNoThread::LookupSubPic` | Found while reviewing CID 1690616. When `AllocDynamic()` failed, it returned `false` while still holding the subtitle provider's lock taken by `pSubPicProvider->Lock()`, so the next `Lock()` from another thread (e.g. the subtitle source) blocked forever. Now unlocks before returning. |
 | 1690617, 1690746, 1690747 (and related) | `Source/RifePlaybackPipeline.cpp`, `Source/NvidiaMaxineVSR.cpp`, `Source/NvidiaFrameInterpolation.cpp` | Found while reviewing the uncaught-exception reports. Nine `std::filesystem::exists` / `is_regular_file` calls used the throwing overloads. Maxine probes every `PATH` entry, so a stale entry (a drive with no media, an offline share, access denied) threw `filesystem_error`; in the RIFE worker thread (`WorkerMain` -> `EnsureRuntimeBuild`, no `try`) that calls `std::terminate` and kills the player. Now the `error_code` overloads; an error counts as "not present". |
+| (none) | `Source/Helper.cpp` `CopyFrameYV12` | Found while reviewing the `CopySample` out-of-bounds reports. It copied a whole source row (`src_pitch` bytes) into each destination row. The input surface is created at the frame width (`VR_Extradata::FrameWidth`) while the stride comes from `biWidth`, which decoders pad, so when the driver's surface pitch is narrower than the decoder stride the last chroma row was written past the end of the locked surface. Now clamped to `min(src_pitch, dst_pitch)` like `CopyPlaneAsIs`; reproduced as a heap-buffer-overflow under AddressSanitizer with a 1366-wide frame and a 1376-byte stride, and verified fixed. |
 | (none) | `Source/DXVA2VP.cpp` `InitVideoProcessor` | `guids` from `GetVideoProcessorDeviceGuids()` leaked when the test input surface failed. Not reported by Coverity; found while checking CID 1690569. |
 
 ## Third-party (exclude, do not patch)
@@ -91,10 +92,32 @@ Eleven more reports are in MSVC/ATL headers.
 | 1690740 | `Source/NvidiaMaxineVSR.cpp` `~CNvidiaMaxineVSR` | `UnloadRuntime()`; its model-loader join is guarded. |
 | 1690745 | `Source/DX11VideoProcessor.cpp` `~CDX11VideoProcessor` | Display config and HDR restore through Win32 calls; allocation only. |
 
+## Out-of-bounds (reviewed 2026-12-01)
+
+Four first-party reports, all in `CopySample`. Three more are in MSVC/ATL
+headers.
+
+| CID | Location | Verdict |
+| --- | --- | --- |
+| 1690542, 1690575 | `Source/DX9VideoProcessor.cpp` `CopySample` | No out-of-bounds in `CopySample` itself. The Dolby Vision `memcmp` reads `sizeof(ycc_to_rgb_matrix) + sizeof(ycc_to_rgb_offset)` from `ycc_to_rgb_matrix`, deliberately crossing into the adjacent member; the struct is `#pragma pack(1)` and both operands are whole `MediaSideDataDOVIMetadata` objects. The system-memory path requires `GetActualDataLength() >= abs(m_srcPitch) * m_srcLines`, and `m_srcLines = height * PitchCoeff / 2` covers exactly the planes read (including odd heights). The `memcpy` into `m_Dovi.msd` is size-checked. |
+| 1690589, 1690629 | `Source/DX11VideoProcessor.cpp` `CopySample` | Same as DX9; `MemCopyToTexSrcVideo` reads the same plane sizes. |
+
+**Real, deferred: the row converters.** The review of where `CopySample`
+writes found that `CopyFrameRGB24` (+SSSE3), `CopyFrameRGB48` (+SSSE3),
+`CopyFrameBGR48`, `CopyFrameBGRA64`, `CopyFrameB64A`, `CopyFrameV210`,
+`CopyFrameY410`, `CopyFrameR210`, `CopyFrameR10k` and `CopyPlane10to16` in
+`Source/Helper.cpp` size each row from `src_pitch` only, so they have the same
+overrun as `CopyFrameYV12` when a padded `biWidth` meets a narrower surface
+pitch. Not fixed here: clamping the pixel count changes the row remainders,
+and the scalar and SIMD tail code only handles the remainders a 4-byte-aligned
+source stride produces (for example `CopyFrameRGB24` never handles a remainder
+of 3), so each needs its tail rewritten and testing on Windows with a decoder
+that pads `biWidth`. In practice drivers align surface pitch more than
+decoders pad strides, which is why this has not shown up.
+
 ## Not yet reviewed
 
-- Out-of-bounds reports in `CopySample` (1690542, 1690575, 1690589, 1690629),
-  division by zero in `Source/SubPic/DX11SubPic.cpp` (1690559, 1690608),
+- Division by zero in `Source/SubPic/DX11SubPic.cpp` (1690559, 1690608),
   untrusted divisor in `DX11VideoProcessor::InitMediaType` (1690739),
   `Source/VideoProcessor.cpp` `Release` (1690620), and
   `NvidiaMaxineVSR::Process` dead code (1690730).
