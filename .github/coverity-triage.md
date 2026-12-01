@@ -115,6 +115,12 @@ of 3), so each needs its tail rewritten and testing on Windows with a decoder
 that pads `biWidth`. In practice drivers align surface pitch more than
 decoders pad strides, which is why this has not shown up.
 
+## Resource leak (reviewed 2026-12-01)
+
+| CID | Location | Verdict |
+| --- | --- | --- |
+| 1690621 | `Source/SettingsDialogTheme.cpp` `InitializeSettingsDialogTheme` | False positive (see also 1690637 above). `DialogTheme` and its two brushes are owned by a `unique_ptr` until the subclass is installed, so every early return frees them; afterwards `DialogProc` deletes it on `WM_NCDESTROY`. `GetDC` is paired with `ReleaseDC` with no return in between. |
+
 ## Not yet reviewed
 
 - Division by zero in `Source/SubPic/DX11SubPic.cpp` (1690559, 1690608),
