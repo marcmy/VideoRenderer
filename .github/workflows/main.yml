@@ -3,10 +3,13 @@ on:
   push:
     branches: [master]
     paths-ignore:
+      - '.github/coverity-triage.md'
       - '.github/dependabot.yml'
       - '.github/workflows/coverity-scan.yml'
       - '.github/workflows/supply-chain-audit.yml'
   pull_request:
+    paths-ignore:
+      - '.github/coverity-triage.md'
   workflow_dispatch:
 permissions:
   contents: read
