@@ -5399,6 +5399,8 @@ HRESULT CDX11VideoProcessor::Reset(bool bDisplayModeChange)
 
 HRESULT CDX11VideoProcessor::GetCurentImage(long *pDIBImage)
 {
+	CheckPointer(m_pDevice, E_ABORT);
+
 	UINT w = m_srcRectWidth;
 	UINT h = m_srcRectHeight;
 	if (m_srcAnamorphic) {
@@ -6741,6 +6743,7 @@ STDMETHODIMP CDX11VideoProcessor::SetAlphaBitmap(const MFVideoAlphaBitmap *pBmpP
 	CheckPointer(pBmpParms, E_POINTER);
 	CAutoLock cRendererLock(&m_pFilter->m_RendererLock);
 
+	CheckPointer(m_pDevice, E_ABORT);
 	HRESULT hr = S_FALSE;
 
 	if (pBmpParms->GetBitmapFromDC && pBmpParms->bitmap.hdc) {
@@ -6785,6 +6788,7 @@ STDMETHODIMP CDX11VideoProcessor::UpdateAlphaBitmapParameters(const MFVideoAlpha
 	CheckPointer(pBmpParms, E_POINTER);
 	CAutoLock cRendererLock(&m_pFilter->m_RendererLock);
 
+	CheckPointer(m_pDevice, E_ABORT);
 	if (m_bAlphaBitmapEnable) {
 		if (pBmpParms->dwFlags & MFVideoAlphaBitmap_SrcRect) {
 			m_AlphaBitmapRectSrc = pBmpParms->rcSrc;
