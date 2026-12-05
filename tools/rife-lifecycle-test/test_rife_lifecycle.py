@@ -55,6 +55,19 @@ assert gap.index("if (!previous->sourcePresentationQueued)") < gap.index("QueueS
 assert gap.index("QueueSourceFrame(*previous, previous->time)") < gap.index("QueueSourceFrame(*currentFrame, currentFrame->time)")
 assert "adaptiveGapEnd = currentFrame->time" in gap and "continue;" in gap
 
+# An engine build can outlive the renderer instance when the player switches
+# files, so its thread must keep the renderer DLL loaded until it exits, and a
+# loaded runtime stays pinned so its TensorRT plugin registration never races
+# another instance's builder.
+assert ".detach()" not in rife_pipeline, "unjoined renderer threads must pin the renderer DLL"
+pinned_main = function_body(rife_pipeline, "DWORD WINAPI PinnedThreadMain(")
+assert pinned_main.rstrip("}").rstrip().endswith("FreeLibraryAndExitThread(module, 0);")
+assert "GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS," in function_body(rife_pipeline, "bool StartModulePinnedThread(")
+build = function_body(rife_pipeline, "void EnsureRuntimeBuild(")
+assert "StartModulePinnedThread([state, device" in build and "std::thread(" not in build
+init = rife_loader[rife_loader.index("HMODULE module = LoadLibraryExW(modulePath.c_str()"):]
+assert init.index("GET_MODULE_HANDLE_EX_FLAG_PIN") < init.index("exports.create(&params, &handle)")
+
 # Fast-motion hold: decided from SVPflow1 motion before inference, and always a
 # repeat of the earlier source frame, never a scene blend.
 process_pair = function_body(rife_pipeline, "void ProcessPairJob(")

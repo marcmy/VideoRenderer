@@ -290,6 +290,16 @@ bool CRifeFrameInterpolation::LoadAndCreate(
         return false;
     }
 
+    // Keep a compatible runtime loaded for the rest of the process. Unloading
+    // it removes its TensorRT plugin from nvinfer's process-wide registry and
+    // can unload nvinfer itself, racing another renderer instance's engine
+    // build on another thread (an access violation inside
+    // createInferBuilder/getBuilderPluginRegistry when switching files).
+    // Later FreeLibrary calls on this module become no-ops.
+    HMODULE pinned = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+        reinterpret_cast<LPCWSTR>(module), &pinned);
+
     MpcvrRifeCreateParams params = {};
     params.device = device;
     params.width = width;

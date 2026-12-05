@@ -25,7 +25,9 @@
 #include <cstdint>
 #include <deque>
 #include <filesystem>
+#include <functional>
 #include <limits>
+#include <new>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -44,6 +46,46 @@ constexpr ULONGLONG kRuntimeRetryDelayMs = 2'000;
 // Never use texture addresses or source timestamps as content generations.
 // Pool reuse, seeking and repeat playback can reproduce both.
 std::atomic_uint64_t nextInputPairId = 1;
+
+// Runs work on a thread that nothing joins, keeping this renderer DLL loaded
+// until the thread has exited. A player can release the filter and unload the
+// DLL (DllCanUnloadNow sees no objects) while a TensorRT engine build for the
+// previous file is still running; returning into unmapped code then crashes
+// the player without a message. FreeLibraryAndExitThread drops the reference
+// only after the last instruction from this module has run.
+DWORD WINAPI PinnedThreadMain(LPVOID parameter)
+{
+    auto* work = static_cast<std::function<void()>*>(parameter);
+    try {
+        (*work)();
+    } catch (...) {
+        // Never let an exception unwind out of a thread entry point.
+    }
+    delete work;
+    HMODULE module = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+        reinterpret_cast<LPCWSTR>(&PinnedThreadMain), &module);
+    FreeLibraryAndExitThread(module, 0);
+}
+
+// Returns false, without running work, when the thread cannot be started.
+bool StartModulePinnedThread(std::function<void()> work)
+{
+    HMODULE module = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+            reinterpret_cast<LPCWSTR>(&PinnedThreadMain), &module) || !module) {
+        return false;
+    }
+    auto* parameter = new (std::nothrow) std::function<void()>(std::move(work));
+    HANDLE thread = parameter ? CreateThread(nullptr, 0, PinnedThreadMain, parameter, 0, nullptr) : nullptr;
+    if (!thread) {
+        delete parameter;
+        FreeLibrary(module);
+        return false;
+    }
+    CloseHandle(thread);
+    return true;
+}
 
 std::wstring FormatPressureReasons(const uint32_t reasons)
 {
@@ -1401,7 +1443,9 @@ struct CRifePlaybackPipeline::Impl
         device->AddRef();
         const uint32_t gpuIndex = key.gpu == RIFE_GPU_Auto
             ? UINT32_MAX : static_cast<uint32_t>(key.gpu);
-        std::thread([state, device, width, height, gpuIndex, key, model, cache]() {
+        // A build can outlast this pipeline and the renderer instance (switching
+        // files), so the thread keeps the renderer DLL loaded until it exits.
+        const bool started = StartModulePinnedThread([state, device, width, height, gpuIndex, key, model, cache]() {
             auto runtime = std::make_shared<CRifeFrameInterpolation>();
             bool ok;
             if (key.model == RIFE_MODEL_MAXINE) {
@@ -1437,7 +1481,17 @@ struct CRifePlaybackPipeline::Impl
             }
             state->success.store(ok, std::memory_order_release);
             state->done.store(true, std::memory_order_release);
-        }).detach();
+        });
+        if (!started) {
+            device->Release();
+            {
+                std::lock_guard lock(state->mutex);
+                state->status = L"RIFE runtime build thread could not start";
+            }
+            state->retryAfterTick.store(GetTickCount64() + kRuntimeRetryDelayMs,
+                std::memory_order_release);
+            state->done.store(true, std::memory_order_release);
+        }
     }
 
     static uint64_t ElapsedMicroseconds(const std::chrono::steady_clock::time_point start)
