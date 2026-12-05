@@ -13,6 +13,7 @@
 #include "RollingTimingWindow.h"
 #include "MaxineCompletionEvent.h"
 #include "MaxineRunFailure.h"
+#include "ModulePinnedThread.h"
 
 #include <d3d11_4.h>
 #include <algorithm>
@@ -1160,6 +1161,13 @@ struct CNvidiaMaxineVSR::Impl
 				dependencies.push_back(featureModule);
 				hRuntimeDependencies = std::move(dependencies);
 				runtimeDirectory = directory;
+				// Keep the runtime (TensorRT, NPP, NGX and the effect DLLs) loaded
+				// for the rest of the process. Every new file creates a new
+				// renderer, and reloading these on the render path delayed the
+				// start of playback; UnloadRuntime's FreeLibrary calls become no-ops.
+				PinLoadedModule(hNvCVImage);
+				PinLoadedModule(hNvVideoEffects);
+				for (HMODULE module : hRuntimeDependencies) PinLoadedModule(module);
 				break;
 			}
 
@@ -1550,6 +1558,20 @@ CNvidiaMaxineVSR::CNvidiaMaxineVSR()
 CNvidiaMaxineVSR::~CNvidiaMaxineVSR()
 {
 #ifdef _WIN64
+	// Closing a file must not wait for its background model load, which can
+	// take seconds: the next file would only open once it finished. Hand the
+	// effect to a thread that finishes the load and then cleans up; it keeps
+	// this DLL, the D3D device references and the CUDA context alive until then.
+	if (m_impl->modelLoadThread.joinable() && !m_impl->modelLoadDone.load(std::memory_order_acquire)) {
+		Impl* impl = m_impl.release();
+		if (StartModulePinnedThread([impl]() {
+				impl->UnloadRuntime();
+				delete impl;
+			})) {
+			return;
+		}
+		m_impl.reset(impl);
+	}
 	m_impl->UnloadRuntime();
 #endif
 }

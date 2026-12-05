@@ -59,14 +59,26 @@ assert "adaptiveGapEnd = currentFrame->time" in gap and "continue;" in gap
 # files, so its thread must keep the renderer DLL loaded until it exits, and a
 # loaded runtime stays pinned so its TensorRT plugin registration never races
 # another instance's builder.
-assert ".detach()" not in rife_pipeline, "unjoined renderer threads must pin the renderer DLL"
-pinned_main = function_body(rife_pipeline, "DWORD WINAPI PinnedThreadMain(")
+pinned_header = (repo / "Source" / "ModulePinnedThread.h").read_text(encoding="utf-8")
+maxine = (repo / "Source" / "NvidiaMaxineVSR.cpp").read_text(encoding="utf-8")
+for source in (rife_pipeline, maxine):
+    assert ".detach()" not in source, "unjoined renderer threads must pin the renderer DLL"
+pinned_main = function_body(pinned_header, "inline DWORD WINAPI ModulePinnedThreadMain(")
 assert pinned_main.rstrip("}").rstrip().endswith("FreeLibraryAndExitThread(module, 0);")
-assert "GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS," in function_body(rife_pipeline, "bool StartModulePinnedThread(")
+assert "GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS," in function_body(pinned_header, "inline bool StartModulePinnedThread(")
+assert "GET_MODULE_HANDLE_EX_FLAG_PIN" in function_body(pinned_header, "inline void PinLoadedModule(")
 build = function_body(rife_pipeline, "void EnsureRuntimeBuild(")
 assert "StartModulePinnedThread([state, device" in build and "std::thread(" not in build
-init = rife_loader[rife_loader.index("HMODULE module = LoadLibraryExW(modulePath.c_str()"):]
-assert init.index("GET_MODULE_HANDLE_EX_FLAG_PIN") < init.index("exports.create(&params, &handle)")
+init = function_body(rife_loader, "bool CRifeFrameInterpolation::LoadAndCreate(")
+assert init.index("PinLoadedModule(module)") < init.index("exports.create(&params, &handle)")
+
+# Maxine: runtime DLLs stay loaded across files, and closing a file never
+# waits for that file's background model load.
+load = function_body(maxine, "bool LoadRuntime(")
+assert load.index("PinLoadedModule(") < load.index("break;")
+destructor = function_body(maxine, "CNvidiaMaxineVSR::~CNvidiaMaxineVSR()")
+assert "StartModulePinnedThread(" in destructor and "m_impl.release()" in destructor
+assert destructor.index("modelLoadDone") < destructor.index("StartModulePinnedThread(")
 
 # Fast-motion hold: decided from SVPflow1 motion before inference, and always a
 # repeat of the earlier source frame, never a scene blend.

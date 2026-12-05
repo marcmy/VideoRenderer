@@ -12,6 +12,7 @@
 #include "RifeRuntimeCachePolicy.h"
 #include "RifeSceneBlender.h"
 #include "SvpSceneDetector.h"
+#include "ModulePinnedThread.h"
 #include "RollingTimingWindow.h"
 #include "Shaders.h"
 #include "VideoRenderer.h"
@@ -47,45 +48,6 @@ constexpr ULONGLONG kRuntimeRetryDelayMs = 2'000;
 // Pool reuse, seeking and repeat playback can reproduce both.
 std::atomic_uint64_t nextInputPairId = 1;
 
-// Runs work on a thread that nothing joins, keeping this renderer DLL loaded
-// until the thread has exited. A player can release the filter and unload the
-// DLL (DllCanUnloadNow sees no objects) while a TensorRT engine build for the
-// previous file is still running; returning into unmapped code then crashes
-// the player without a message. FreeLibraryAndExitThread drops the reference
-// only after the last instruction from this module has run.
-DWORD WINAPI PinnedThreadMain(LPVOID parameter)
-{
-    auto* work = static_cast<std::function<void()>*>(parameter);
-    try {
-        (*work)();
-    } catch (...) {
-        // Never let an exception unwind out of a thread entry point.
-    }
-    delete work;
-    HMODULE module = nullptr;
-    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
-        reinterpret_cast<LPCWSTR>(&PinnedThreadMain), &module);
-    FreeLibraryAndExitThread(module, 0);
-}
-
-// Returns false, without running work, when the thread cannot be started.
-bool StartModulePinnedThread(std::function<void()> work)
-{
-    HMODULE module = nullptr;
-    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
-            reinterpret_cast<LPCWSTR>(&PinnedThreadMain), &module) || !module) {
-        return false;
-    }
-    auto* parameter = new (std::nothrow) std::function<void()>(std::move(work));
-    HANDLE thread = parameter ? CreateThread(nullptr, 0, PinnedThreadMain, parameter, 0, nullptr) : nullptr;
-    if (!thread) {
-        delete parameter;
-        FreeLibrary(module);
-        return false;
-    }
-    CloseHandle(thread);
-    return true;
-}
 
 std::wstring FormatPressureReasons(const uint32_t reasons)
 {

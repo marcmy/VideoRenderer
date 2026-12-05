@@ -5,6 +5,7 @@
  */
 
 #include "RifeFrameInterpolation.h"
+#include "ModulePinnedThread.h"
 
 #include <Windows.h>
 
@@ -295,10 +296,7 @@ bool CRifeFrameInterpolation::LoadAndCreate(
     // can unload nvinfer itself, racing another renderer instance's engine
     // build on another thread (an access violation inside
     // createInferBuilder/getBuilderPluginRegistry when switching files).
-    // Later FreeLibrary calls on this module become no-ops.
-    HMODULE pinned = nullptr;
-    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
-        reinterpret_cast<LPCWSTR>(module), &pinned);
+    PinLoadedModule(module);
 
     MpcvrRifeCreateParams params = {};
     params.device = device;
