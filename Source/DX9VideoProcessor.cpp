@@ -1187,7 +1187,10 @@ BOOL CDX9VideoProcessor::InitMediaType(const CMediaType* pmt)
 		}
 	}
 
-	if (m_srcRect.IsRectNull()) {
+	// An empty rcSource means the whole frame (DirectShow convention). Checking only for an
+	// all-zero rect let a degenerate one such as {5,5,5,5} through, and a 0x0 source rect
+	// then divided by std::gcd(0, 0) == 0 below.
+	if (m_srcRect.IsRectEmpty()) {
 		m_srcRect.SetRect(0, 0, origW, origH);
 	}
 	m_srcRectWidth  = m_srcRect.Width();

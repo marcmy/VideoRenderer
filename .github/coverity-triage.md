@@ -21,6 +21,8 @@ Status values:
 | 1690617, 1690746, 1690747 (and related) | `Source/RifePlaybackPipeline.cpp`, `Source/NvidiaMaxineVSR.cpp`, `Source/NvidiaFrameInterpolation.cpp` | Found while reviewing the uncaught-exception reports. Nine `std::filesystem::exists` / `is_regular_file` calls used the throwing overloads. Maxine probes every `PATH` entry, so a stale entry (a drive with no media, an offline share, access denied) threw `filesystem_error`; in the RIFE worker thread (`WorkerMain` -> `EnsureRuntimeBuild`, no `try`) that calls `std::terminate` and kills the player. Now the `error_code` overloads; an error counts as "not present". |
 | (none) | `Source/Helper.cpp` `CopyFrameYV12` | Found while reviewing the `CopySample` out-of-bounds reports. It copied a whole source row (`src_pitch` bytes) into each destination row. The input surface is created at the frame width (`VR_Extradata::FrameWidth`) while the stride comes from `biWidth`, which decoders pad, so when the driver's surface pitch is narrower than the decoder stride the last chroma row was written past the end of the locked surface. Now clamped to `min(src_pitch, dst_pitch)` like `CopyPlaneAsIs`; reproduced as a heap-buffer-overflow under AddressSanitizer with a 1366-wide frame and a 1376-byte stride, and verified fixed. |
 | (none) | `Source/DXVA2VP.cpp` `InitVideoProcessor` | `guids` from `GetVideoProcessorDeviceGuids()` leaked when the test input surface failed. Not reported by Coverity; found while checking CID 1690569. |
+| 1690739 | `Source/DX11VideoProcessor.cpp`, `Source/DX9VideoProcessor.cpp` `InitMediaType` | `m_srcRect` comes straight from the decoder's `rcSource`, and only an all-zero rect was replaced by the full frame. A degenerate rect such as `{5,5,5,5}` gave a 0x0 source and `std::gcd(0, 0) == 0` was then used as a divisor. Now any empty rect means the whole frame (the DirectShow convention). |
+| 1690591 | `Source/DX9Helper.cpp` `Dump4ByteSurface` | The `GetDevice()` result was ignored, so a failure dereferenced an uninitialized `pDevice`. Debug dump helper only. |
 
 ## Third-party (exclude, do not patch)
 
@@ -146,9 +148,16 @@ renderer code and needs testing against real hosts. MPC-HC and MPC-BE release
 these interfaces before tearing down the graph, which is why this does not
 show up in practice.
 
+## Round 3: remaining Medium/High reports (reviewed 2026-12-05)
+
+| CID | Location | Reason |
+| --- | --- | --- |
+| 1690559, 1690608 | `Source/SubPic/DX11SubPic.cpp` | `1.0f / texDesc.Width` and `/ texDesc.Height`: the texture is created with a non-zero size (D3D11 rejects 0x0), and a float division would give infinity rather than trap. |
+
 ## Not yet reviewed
 
-- Division by zero in `Source/SubPic/DX11SubPic.cpp` (1690559, 1690608),
-  untrusted divisor in `DX11VideoProcessor::InitMediaType` (1690739), and
-  `NvidiaMaxineVSR::Process` dead code (1690730).
+- `CNvidiaMaxineVSR::Process` dead code (1690730): the export has no line
+  number, and reading the function found nothing unreachable (the mode
+  checks, `cudaInput` branches and `_WIN64` split are all live). Check the
+  event in the Coverity UI.
 - Low-impact "Unused value" and copy/move performance reports.
