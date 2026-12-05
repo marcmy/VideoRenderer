@@ -1,6 +1,33 @@
-# Player shutdown capture
+# Player capture tools
 
-Records what 64-bit MPC-HC or MPC-BE is doing between the moment its window
+Two plain-text diagnostics for 64-bit MPC-HC or MPC-BE. Neither installs,
+downloads or sends anything, and both replace your user name and profile
+folder in the report. Review a report before sharing it.
+
+## Crash capture
+
+`Capture-PlayerCrash.cmd` records where the player crashes, including crashes
+that close it without any message.
+
+1. Double-click `Capture-PlayerCrash.cmd`. It waits for the player to start.
+2. Use the player until it crashes, for example by switching quickly through
+   files with PgUp/PgDn.
+3. When the player closes, the script writes `MPCVR-crash-<time>.txt` to your
+   Desktop. Press Q in the script window to stop watching early; the player
+   keeps running.
+
+The script attaches as a debugger that only watches: every exception goes back
+to the player exactly as if nothing were attached. While it watches, MPC-HC's
+own crash dialog does not appear, because the debugger sees the crash first.
+
+The report lists the exit code, any unhandled exception with every thread's
+call stack, up to 40 earlier first-chance faults with the faulting thread's
+stack (`-MaxFirstChance`), and recent renderer, RIFE, Maxine and TensorRT
+debug messages. Stops after 30 minutes by default (`-MaxMinutes`).
+
+## Shutdown capture
+
+Records what the player is doing between the moment its window
 closes and the moment the process exits. Use it when the player lingers for a
 second or two after closing, keeps the video file locked, or a new instance
 reports "The RPC server is unavailable".
