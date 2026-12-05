@@ -51,7 +51,8 @@ public:
         }
         bool Prime(cudaStream_t stream) {
             if (!context->enqueueV3(stream) || cudaStreamSynchronize(stream) != cudaSuccess) return false;
-            if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal) != cudaSuccess) return true;
+            // Thread-local so other threads' CUDA frees cannot break the capture.
+            if (cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal) != cudaSuccess) return true;
             const bool enqueued = context->enqueueV3(stream);
             cudaGraph_t captured = nullptr;
             const auto result = cudaStreamEndCapture(stream, &captured);

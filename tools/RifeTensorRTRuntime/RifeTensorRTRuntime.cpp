@@ -1342,7 +1342,10 @@ private:
                     && (!state->features || state->features->Prime(state->stream))
                     && state->context->enqueueV3(state->stream)
                     && cudaStreamSynchronize(state->stream) == cudaSuccess
-                    && cudaStreamBeginCapture(state->stream, cudaStreamCaptureModeGlobal) == cudaSuccess) {
+                    // Thread-local: global mode makes a GPU free or module
+                    // unload on any other thread (another renderer instance's
+                    // teardown, Maxine) fail with cudaError 900 during capture.
+                    && cudaStreamBeginCapture(state->stream, cudaStreamCaptureModeThreadLocal) == cudaSuccess) {
                 const bool captureEnqueued = state->context->enqueueV3(state->stream);
                 cudaGraph_t graph = nullptr;
                 const cudaError_t captureResult = cudaStreamEndCapture(state->stream, &graph);
