@@ -71,6 +71,12 @@ build = function_body(rife_pipeline, "void EnsureRuntimeBuild(")
 assert "StartModulePinnedThread([state, device" in build and "std::thread(" not in build
 init = function_body(rife_loader, "bool CRifeFrameInterpolation::LoadAndCreate(")
 assert init.index("PinLoadedModule(module)") < init.index("exports.create(&params, &handle)")
+# Runtime creation (CUDA graph capture) and destruction never overlap across
+# renderer instances.
+create = init[init.index("RifeRuntimeLifecycleMutex()") - 60:init.index("exports.create(&params, &handle)")]
+assert "std::lock_guard lock(RifeRuntimeLifecycleMutex());" in create
+reset = function_body(rife_loader, "void CRifeFrameInterpolation::Reset()")
+assert reset.index("std::lock_guard lock(RifeRuntimeLifecycleMutex());") < reset.index("m_destroy(m_handle)")
 
 # Maxine: runtime DLLs stay loaded across files, and closing a file never
 # waits for that file's background model load.

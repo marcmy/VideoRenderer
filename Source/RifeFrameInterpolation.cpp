@@ -13,6 +13,7 @@
 #include <chrono>
 #include <filesystem>
 #include <format>
+#include <mutex>
 #include <string>
 #include <utility>
 #include <vector>
@@ -20,6 +21,13 @@
 namespace {
 
 constexpr wchar_t RuntimeDllName[] = L"MPCVRRifeRuntime64.dll";
+
+// One per process: every renderer instance shares the runtime DLL and CUDA.
+std::mutex& RifeRuntimeLifecycleMutex()
+{
+    static std::mutex mutex;
+    return mutex;
+}
 
 std::filesystem::path ReadEnvironmentPath(const wchar_t* name)
 {
@@ -317,7 +325,16 @@ bool CRifeFrameInterpolation::LoadAndCreate(
         | flowReuseFlags;
 
     void* handle = nullptr;
-    const int result = exports.create(&params, &handle);
+    int result = MPCVR_RIFE_CUDA_FAILURE;
+    {
+        // Runtime creation records CUDA graphs. Older runtimes record them in
+        // global capture mode, where a GPU free or module unload on any other
+        // thread fails with cudaError 900 and TensorRT then aborts the player
+        // (0xC0000409). Switching files tears one renderer's runtime down while
+        // the next file's starts, so creation and destruction never overlap.
+        std::lock_guard lock(RifeRuntimeLifecycleMutex());
+        result = exports.create(&params, &handle);
+    }
     if (result != MPCVR_RIFE_OK || !handle) {
         switch (result) {
             case MPCVR_RIFE_INVALID_ARGUMENT:
@@ -441,6 +458,7 @@ void CRifeFrameInterpolation::Reset() noexcept
     if (m_liveCudaLeases.load(std::memory_order_acquire)) return;
     m_generateFrame = {};
     if (m_handle && m_destroy) {
+        std::lock_guard lock(RifeRuntimeLifecycleMutex());
         m_destroy(m_handle);
     }
     m_handle = nullptr;
