@@ -23,6 +23,7 @@ Status values:
 | (none) | `Source/DXVA2VP.cpp` `InitVideoProcessor` | `guids` from `GetVideoProcessorDeviceGuids()` leaked when the test input surface failed. Not reported by Coverity; found while checking CID 1690569. |
 | 1690739 | `Source/DX11VideoProcessor.cpp`, `Source/DX9VideoProcessor.cpp` `InitMediaType` | `m_srcRect` comes straight from the decoder's `rcSource`, and only an all-zero rect was replaced by the full frame. A degenerate rect such as `{5,5,5,5}` gave a 0x0 source and `std::gcd(0, 0) == 0` was then used as a divisor. Now any empty rect means the whole frame (the DirectShow convention). |
 | 1690591 | `Source/DX9Helper.cpp` `Dump4ByteSurface` | The `GetDevice()` result was ignored, so a failure dereferenced an uninitialized `pDevice`. Debug dump helper only. |
+| 1690622, 1690615 | `Source/Utils/StringUtil.cpp` `str_replace`, `Source/RifePlaybackPipeline.cpp` `FormatPressureReasons` | Copies of a local string that was about to be destroyed: now `std::move`d, or returned directly so NRVO applies. Cold paths; free to fix. |
 
 ## Third-party (exclude, do not patch)
 
@@ -154,10 +155,16 @@ show up in practice.
 | --- | --- | --- |
 | 1690559, 1690608 | `Source/SubPic/DX11SubPic.cpp` | `1.0f / texDesc.Width` and `/ texDesc.Height`: the texture is created with a non-zero size (D3D11 rejects 0x0), and a float division would give infinity rather than trap. |
 
+## Low-impact reports (reviewed 2026-12-05)
+
+| CID | Location | Verdict |
+| --- | --- | --- |
+| 1690546, 1690551, 1690553, 1690566, 1690567, 1690573, 1690586, 1690590, 1690594, 1690601, 1690607, 1690619, 1690627 | `Source/DX9VideoProcessor.cpp`, `Source/DX11VideoProcessor.cpp` `Render`, `FillBlack`, `Process`, `CopySample` | Intentional (upstream pattern). "Unused value" is an `HRESULT` stored by one drawing step (stats, alpha bitmap, shader state, unlock) and overwritten by the next. Drawing is best effort; the `Present()` result is what gets checked and returned, and `Process()` logs its own failures. |
+| 1690748, 1690631, 1690736 | `Source/RifePlaybackPipeline.cpp` `Diagnostics`, `EnsureRuntimeBuild`, `Source/RifeSettingsDialog.cpp` | Copies on cold paths (on-demand diagnostics text, one-time runtime build, settings dialog). Not worth changing. |
+
 ## Not yet reviewed
 
 - `CNvidiaMaxineVSR::Process` dead code (1690730): the export has no line
   number, and reading the function found nothing unreachable (the mode
   checks, `cudaInput` branches and `_WIN64` split are all live). Check the
   event in the Coverity UI.
-- Low-impact "Unused value" and copy/move performance reports.
