@@ -60,7 +60,10 @@ std::wstring FormatPressureReasons(const uint32_t reasons)
     if (reasons & RIFE_PRESSURE_PRESENTATION_SURFACE_WAIT) append(L"surface-wait");
     if (reasons & RIFE_PRESSURE_PRESENTER_STALE_DROP) append(L"stale-drop");
     if (reasons & RIFE_PRESSURE_DELIVERY_SHORTFALL) append(L"output-shortfall");
-    return text.empty() ? std::wstring(L"none") : text;
+    if (text.empty()) {
+        return L"none";
+    }
+    return text;
 }
 
 FrameInterpolationRateMode ToSchedulerMode(const int mode)

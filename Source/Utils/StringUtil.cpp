@@ -42,7 +42,7 @@ void str_replace(std::string& s, const std::string_view from, const std::string_
 	}
 	if (str.size()) {
 		str.append(s, pos);
-		s = str;
+		s = std::move(str);
 	}
 }
 
@@ -58,7 +58,7 @@ void str_replace(std::wstring& s, const std::wstring_view from, const std::wstri
 	}
 	if (str.size()) {
 		str.append(s, pos);
-		s = str;
+		s = std::move(str);
 	}
 }
 
