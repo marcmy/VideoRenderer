@@ -51,8 +51,11 @@ HRESULT Dump4ByteSurface(IDirect3DSurface9* pSurface, const wchar_t* filename)
 		CComPtr<IDirect3DSurface9> pSurfaceShared;
 
 		if (desc.Pool == D3DPOOL_DEFAULT) {
-			IDirect3DDevice9* pDevice;
-			pSurface->GetDevice(&pDevice);
+			IDirect3DDevice9* pDevice = nullptr;
+			hr = pSurface->GetDevice(&pDevice);
+			if (FAILED(hr)) {
+				return hr;
+			}
 			hr = pDevice->CreateOffscreenPlainSurface(desc.Width, desc.Height, desc.Format, D3DPOOL_SYSTEMMEM, &pSurfaceShared, nullptr);
 			if (SUCCEEDED(hr)) {
 				hr = pDevice->GetRenderTargetData(pSurface, pSurfaceShared);
