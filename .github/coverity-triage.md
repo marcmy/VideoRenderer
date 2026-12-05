@@ -121,10 +121,34 @@ decoders pad strides, which is why this has not shown up.
 | --- | --- | --- |
 | 1690621 | `Source/SettingsDialogTheme.cpp` `InitializeSettingsDialogTheme` | False positive (see also 1690637 above). `DialogTheme` and its two brushes are owned by a `unique_ptr` until the subclass is installed, so every early return frees them; afterwards `DialogProc` deletes it on `WM_NCDESTROY`. `GetDC` is paired with `ReleaseDC` with no return in between. |
 
+## Explicit free of COM interface (reviewed 2026-12-05)
+
+**Real, deferred: 1690620** (`Source/VideoProcessor.cpp` `Release`, with
+`CMpcVideoRenderer::m_VideoProcessor`). `CVideoProcessor` is reference
+counted (`AddRef`/`Release`, `delete this` at zero), and `GetService`
+(`MR_VIDEO_MIXER_SERVICE`) hands the host player COM references to it as
+`IMFVideoProcessor` / `IMFVideoMixerBitmap`. The renderer itself owns it
+through a plain `std::unique_ptr`, so `~CMpcVideoRenderer`'s
+`m_VideoProcessor.reset()` deletes it regardless of outstanding references. A
+host that still holds one of those interfaces after the renderer is destroyed
+would then call into freed memory. (The processor is only created in the
+constructor, so this is limited to renderer destruction.)
+
+Not fixed here: switching the owner to call `Release()` instead of `delete`
+alone would only move the use-after-free, because the processor's interface
+methods (`SetAlphaBitmap`, `UpdateAlphaBitmapParameters`, `ClearAlphaBitmap`,
+`GetAlphaBitmapParameters`, `SetProcAmpValues`) and its destructor
+(`~CDX11VideoProcessor` releases `m_pFilter->m_pSubPicQueue`) use the
+`m_pFilter` back-pointer. A complete fix also has to detach every live
+processor from the renderer when it is destroyed and make those methods and
+the destructor tolerate that, which changes object lifetimes in upstream
+renderer code and needs testing against real hosts. MPC-HC and MPC-BE release
+these interfaces before tearing down the graph, which is why this does not
+show up in practice.
+
 ## Not yet reviewed
 
 - Division by zero in `Source/SubPic/DX11SubPic.cpp` (1690559, 1690608),
-  untrusted divisor in `DX11VideoProcessor::InitMediaType` (1690739),
-  `Source/VideoProcessor.cpp` `Release` (1690620), and
+  untrusted divisor in `DX11VideoProcessor::InitMediaType` (1690739), and
   `NvidiaMaxineVSR::Process` dead code (1690730).
 - Low-impact "Unused value" and copy/move performance reports.
