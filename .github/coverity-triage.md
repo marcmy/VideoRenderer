@@ -154,6 +154,7 @@ show up in practice.
 | CID | Location | Reason |
 | --- | --- | --- |
 | 1690559, 1690608 | `Source/SubPic/DX11SubPic.cpp` | `1.0f / texDesc.Width` and `/ texDesc.Height`: the texture is created with a non-zero size (D3D11 rejects 0x0), and a float division would give infinity rather than trap. |
+| 1690730 | `Source/NvidiaMaxineVSR.cpp` `Process` | Intentional: in `unmapOperation ? unmapOperation : L"NvCVImage_UnmapResource"` the fallback is unreachable, because every path that sets `unmapCode` to a failure also names the operation. Kept as a guard in case an unmap path is added that forgets to. |
 
 ## Low-impact reports (reviewed 2026-12-05)
 
@@ -164,7 +165,4 @@ show up in practice.
 
 ## Not yet reviewed
 
-- `CNvidiaMaxineVSR::Process` dead code (1690730): the export has no line
-  number, and reading the function found nothing unreachable (the mode
-  checks, `cudaInput` branches and `_WIN64` split are all live). Check the
-  event in the Coverity UI.
+Nothing outstanding as of the 2026-12-05 scan.
