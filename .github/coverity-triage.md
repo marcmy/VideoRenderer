@@ -168,6 +168,7 @@ show up in practice.
 | CID | Location | Verdict |
 | --- | --- | --- |
 | 1692806 | `Source/RifePlaybackPipeline.cpp` `EnsureRuntimeBuild` | False positive, fixed for consistency. The unlocked `state->status` write runs before the build thread is started, so only the worker thread can see `state`, and other readers wait for the `done` release store that follows it. The write now takes `state->mutex` like the other two so that the field is always written under the lock. |
+| 1690739 (still reported) | `Source/DX11VideoProcessor.cpp`, `Source/DX9VideoProcessor.cpp` `InitMediaType` | Second fix. The trace follows the tainted media type into `InitializeD3D11VP`, which calls `InitMediaType` again. The frame size from VideoRenderer's own extradata block (`VR_Extradata::FrameWidth/FrameHeight`) was used without a range check. The block is part of the format, so an upstream filter could supply one with a zero size; the empty-`rcSource` fallback then made a 0x0 rect and divided by `std::gcd(0, 0)`. The extradata size is now only used when it is positive; otherwise the validated `biWidth`/`biHeight` are kept. |
 
 ## Not yet reviewed
 

@@ -2380,7 +2380,10 @@ BOOL CDX11VideoProcessor::InitMediaType(const CMediaType* pmt)
 	UINT origH = biHeight;
 	if (pmt->FormatLength() == VR_EXRADATA_POS + sizeof(VR_Extradata)) {
 		const VR_Extradata* vrextra = reinterpret_cast<VR_Extradata*>(pmt->pbFormat + VR_EXRADATA_POS);
-		if (vrextra->QueryWidth == pBIH->biWidth && vrextra->QueryHeight == pBIH->biHeight && vrextra->Compression == pBIH->biCompression) {
+		if (vrextra->QueryWidth == pBIH->biWidth && vrextra->QueryHeight == pBIH->biHeight && vrextra->Compression == pBIH->biCompression
+				// the format block can come from any upstream filter; a zero or negative frame size
+				// would turn the empty-rcSource fallback below into a 0x0 rect and divide by zero
+				&& vrextra->FrameWidth > 0 && vrextra->FrameHeight != 0) {
 			origW  = vrextra->FrameWidth;
 			origH = abs(vrextra->FrameHeight);
 		}
