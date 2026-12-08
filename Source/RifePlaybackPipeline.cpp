@@ -1395,7 +1395,10 @@ struct CRifePlaybackPipeline::Impl
         // %LOCALAPPDATA% (access denied, offline redirected folder) would terminate the player.
         std::error_code modelError;
         if (key.model != RIFE_MODEL_MAXINE && (root.empty() || !std::filesystem::exists(model, modelError))) {
-            state->status = std::format(L"RIFE {} model is not installed", RifeModelDisplayName(key.model));
+            {
+                std::lock_guard lock(state->mutex);
+                state->status = std::format(L"RIFE {} model is not installed", RifeModelDisplayName(key.model));
+            }
             state->retryAfterTick.store(GetTickCount64() + kRuntimeRetryDelayMs,
                 std::memory_order_release);
             state->done.store(true, std::memory_order_release);

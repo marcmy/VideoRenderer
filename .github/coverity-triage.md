@@ -163,6 +163,12 @@ show up in practice.
 | 1690546, 1690551, 1690553, 1690566, 1690567, 1690573, 1690586, 1690590, 1690594, 1690601, 1690607, 1690619, 1690627 | `Source/DX9VideoProcessor.cpp`, `Source/DX11VideoProcessor.cpp` `Render`, `FillBlack`, `Process`, `CopySample` | Intentional (upstream pattern). "Unused value" is an `HRESULT` stored by one drawing step (stats, alpha bitmap, shader state, unlock) and overwritten by the next. Drawing is best effort; the `Present()` result is what gets checked and returned, and `Process()` logs its own failures. |
 | 1690748, 1690631, 1690736 | `Source/RifePlaybackPipeline.cpp` `Diagnostics`, `EnsureRuntimeBuild`, `Source/RifeSettingsDialog.cpp` | Copies on cold paths (on-demand diagnostics text, one-time runtime build, settings dialog). Not worth changing. |
 
+## New in the 2026-12-08 scan
+
+| CID | Location | Verdict |
+| --- | --- | --- |
+| 1692806 | `Source/RifePlaybackPipeline.cpp` `EnsureRuntimeBuild` | False positive, fixed for consistency. The unlocked `state->status` write runs before the build thread is started, so only the worker thread can see `state`, and other readers wait for the `done` release store that follows it. The write now takes `state->mutex` like the other two so that the field is always written under the lock. |
+
 ## Not yet reviewed
 
-Nothing outstanding as of the 2026-12-05 scan.
+Nothing outstanding as of the 2026-12-08 scan.
