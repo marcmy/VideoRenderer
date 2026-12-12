@@ -443,6 +443,8 @@ bool CDX11VideoProcessor::PrepareRifePresentationSource(const UINT sourceSurface
     m_RifePreparedMaxineSize = m_MaxineVSRSize;
     m_RifePreparedMaxineMode = m_iMaxineResolvedMode;
     m_RifePreparedMaxineOversampleClamped = m_bMaxineOversampleClamped;
+    m_RifePreparedMaxineOversampleGuarded = m_bMaxineOversampleGuarded;
+    m_RifePreparedMaxineNativeStrengthUsed = m_bMaxineNativeStrengthUsed;
     m_RifePreparedMaxinePipeline = m_strMaxinePipeline;
     m_RifePreparedMaxineStatus = m_strMaxineVSRStatus;
     m_RifePreparedMaxineKey = {m_FrameInterpolationGeneration.load(), frameTime, sourceSurface};

@@ -74,6 +74,7 @@ enum :int {
 
 enum :int {
 	MAXINE_SCALE_MatchOutput = 0,
+	MAXINE_SCALE_1X = 100,
 	MAXINE_SCALE_4_3X = 133,
 	MAXINE_SCALE_1_5X = 150,
 	MAXINE_SCALE_2X = 200,

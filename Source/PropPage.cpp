@@ -132,8 +132,9 @@ void EnableMaxineDialogControls(HWND hwnd)
 		&& sourceMode != MAXINE_SOURCE_StreamingMedium && sourceMode != MAXINE_SOURCE_StreamingUltra;
 	EnableWindow(GetDlgItem(hwnd, IDC_MAXINE_QUALITY), selectableQuality);
 	EnableWindow(GetDlgItem(hwnd, IDC_STATIC_MAXINE_QUALITY), selectableQuality);
-	EnableWindow(GetDlgItem(hwnd, IDC_MAXINE_AMOUNT), enabled && upscale && sourceMode != MAXINE_SOURCE_Bicubic);
-	EnableWindow(GetDlgItem(hwnd, IDC_STATIC_MAXINE_AMOUNT), enabled && upscale && sourceMode != MAXINE_SOURCE_Bicubic);
+	const bool amountSelectable = enabled && ((upscale && sourceMode != MAXINE_SOURCE_Bicubic) || deblurOnly);
+	EnableWindow(GetDlgItem(hwnd, IDC_MAXINE_AMOUNT), amountSelectable);
+	EnableWindow(GetDlgItem(hwnd, IDC_STATIC_MAXINE_AMOUNT), amountSelectable);
 	EnableWindow(GetDlgItem(hwnd, IDC_STATIC_MAXINE_OVERSAMPLE), enabled && upscale && scale == MAXINE_SCALE_MatchOutput);
 	EnableWindow(GetDlgItem(hwnd, IDC_MAXINE_OVERSAMPLE), enabled && upscale && scale == MAXINE_SCALE_MatchOutput);
 	EnableWindow(GetDlgItem(hwnd, IDC_MAXINE_SOURCE_LIMIT), enabled);
@@ -198,6 +199,7 @@ void InitializeMaxineDialog(HWND hwnd, const Settings_t& settings)
 	});
 	PopulateMaxineCombo(hwnd, IDC_MAXINE_SCALE, {
 		{L"Match player output", MAXINE_SCALE_MatchOutput},
+		{L"1x (native resolution)", MAXINE_SCALE_1X},
 		{L"1.33x (4/3)", MAXINE_SCALE_4_3X},
 		{L"1.5x", MAXINE_SCALE_1_5X},
 		{L"2x", MAXINE_SCALE_2X},

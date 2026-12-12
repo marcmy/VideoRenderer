@@ -13,6 +13,7 @@
 #include "RollingTimingWindow.h"
 #include "MaxineCompletionEvent.h"
 #include "MaxineRunFailure.h"
+#include "MaxineSpatialPolicy.h"
 #include "CudaLifecycleLock.h"
 #include "ModulePinnedThread.h"
 
@@ -80,6 +81,14 @@ struct CUevent_st;
 using CUevent = CUevent_st*;
 struct CUctx_st;
 using CUcontext = CUctx_st*;
+struct CUarray_st;
+using CUarray = CUarray_st*;
+struct CUmipmappedArray_st;
+using CUmipmappedArray = CUmipmappedArray_st*;
+struct CUextMemory_st;
+using CUexternalMemory = CUextMemory_st*;
+struct CUextSemaphore_st;
+using CUexternalSemaphore = CUextSemaphore_st*;
 using CUdevice = int;
 using CUresult = int;
 using CUdeviceptr = unsigned long long;
@@ -87,6 +96,130 @@ using CUdeviceptr = unsigned long long;
 constexpr CUresult CUDA_SUCCESS = 0;
 constexpr CUresult CUDA_ERROR_NOT_READY = 600;
 constexpr unsigned CU_STREAM_NON_BLOCKING = 1;
+constexpr unsigned CU_EVENT_DISABLE_TIMING = 0x2;
+constexpr unsigned CUDA_ARRAY3D_SURFACE_LDST = 0x02;
+constexpr unsigned CUDA_EXTERNAL_MEMORY_DEDICATED = 0x1;
+
+enum CUarray_format : int {
+	CU_AD_FORMAT_UNSIGNED_INT8 = 0x01,
+};
+
+enum CUmemorytype : int {
+	CU_MEMORYTYPE_HOST = 0x01,
+	CU_MEMORYTYPE_DEVICE = 0x02,
+	CU_MEMORYTYPE_ARRAY = 0x03,
+	CU_MEMORYTYPE_UNIFIED = 0x04,
+};
+
+enum CUexternalMemoryHandleType : int {
+	CU_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_RESOURCE = 6,
+	CU_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_RESOURCE_KMT = 7,
+};
+
+enum CUexternalSemaphoreHandleType : int {
+	CU_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D11_FENCE = 5,
+};
+
+struct CUDA_MEMCPY2D {
+	size_t srcXInBytes;
+	size_t srcY;
+	CUmemorytype srcMemoryType;
+	const void* srcHost;
+	CUdeviceptr srcDevice;
+	CUarray srcArray;
+	size_t srcPitch;
+	size_t dstXInBytes;
+	size_t dstY;
+	CUmemorytype dstMemoryType;
+	void* dstHost;
+	CUdeviceptr dstDevice;
+	CUarray dstArray;
+	size_t dstPitch;
+	size_t WidthInBytes;
+	size_t Height;
+};
+
+struct CUDA_ARRAY3D_DESCRIPTOR {
+	size_t Width;
+	size_t Height;
+	size_t Depth;
+	CUarray_format Format;
+	unsigned int NumChannels;
+	unsigned int Flags;
+};
+
+struct CUDA_EXTERNAL_MEMORY_HANDLE_DESC {
+	CUexternalMemoryHandleType type;
+	union {
+		int fd;
+		struct {
+			void* handle;
+			const void* name;
+		} win32;
+		const void* nvSciBufObject;
+	} handle;
+	unsigned long long size;
+	unsigned int flags;
+	unsigned int reserved[16];
+};
+
+struct CUDA_EXTERNAL_MEMORY_MIPMAPPED_ARRAY_DESC {
+	unsigned long long offset;
+	CUDA_ARRAY3D_DESCRIPTOR arrayDesc;
+	unsigned int numLevels;
+	unsigned int reserved[16];
+};
+
+struct CUDA_EXTERNAL_SEMAPHORE_HANDLE_DESC {
+	CUexternalSemaphoreHandleType type;
+	union {
+		int fd;
+		struct {
+			void* handle;
+			const void* name;
+		} win32;
+		const void* nvSciSyncObj;
+	} handle;
+	unsigned int flags;
+	unsigned int reserved[16];
+};
+
+struct CUDA_EXTERNAL_SEMAPHORE_SIGNAL_PARAMS {
+	struct {
+		struct {
+			unsigned long long value;
+		} fence;
+		union {
+			void* fence;
+			unsigned long long reserved;
+		} nvSciSync;
+		struct {
+			unsigned long long key;
+		} keyedMutex;
+		unsigned int reserved[12];
+	} params;
+	unsigned int flags;
+	unsigned int reserved[16];
+};
+
+struct CUDA_EXTERNAL_SEMAPHORE_WAIT_PARAMS {
+	struct {
+		struct {
+			unsigned long long value;
+		} fence;
+		union {
+			void* fence;
+			unsigned long long reserved;
+		} nvSciSync;
+		struct {
+			unsigned long long key;
+			unsigned int timeoutMs;
+		} keyedMutex;
+		unsigned int reserved[10];
+	} params;
+	unsigned int flags;
+	unsigned int reserved[16];
+};
 
 using PFN_cuInit = CUresult (WINAPI*)(unsigned int flags);
 using PFN_cuD3D11GetDevice = CUresult (WINAPI*)(CUdevice* device, IDXGIAdapter* adapter);
@@ -104,7 +237,18 @@ using PFN_cuEventCreate = CUresult (WINAPI*)(CUevent* event, unsigned int flags)
 using PFN_cuEventDestroy = CUresult (WINAPI*)(CUevent event);
 using PFN_cuEventRecord = CUresult (WINAPI*)(CUevent event, CUstream stream);
 using PFN_cuEventQuery = CUresult (WINAPI*)(CUevent event);
+using PFN_cuEventSynchronize = CUresult (WINAPI*)(CUevent event);
 using PFN_cuEventElapsedTime = CUresult (WINAPI*)(float* milliseconds, CUevent start, CUevent end);
+using PFN_cuMemcpy2DAsync = CUresult (WINAPI*)(const CUDA_MEMCPY2D* pCopy, CUstream hStream);
+using PFN_cuImportExternalMemory = CUresult (WINAPI*)(CUexternalMemory* extMem_out, const CUDA_EXTERNAL_MEMORY_HANDLE_DESC* memHandleDesc);
+using PFN_cuDestroyExternalMemory = CUresult (WINAPI*)(CUexternalMemory extMem);
+using PFN_cuExternalMemoryGetMappedMipmappedArray = CUresult (WINAPI*)(CUmipmappedArray* mipmap, CUexternalMemory extMem, const CUDA_EXTERNAL_MEMORY_MIPMAPPED_ARRAY_DESC* mipmapDesc);
+using PFN_cuMipmappedArrayGetLevel = CUresult (WINAPI*)(CUarray* pLevelArray, CUmipmappedArray hMipmappedArray, unsigned int level);
+using PFN_cuMipmappedArrayDestroy = CUresult (WINAPI*)(CUmipmappedArray hMipmappedArray);
+using PFN_cuImportExternalSemaphore = CUresult (WINAPI*)(CUexternalSemaphore* extSem_out, const CUDA_EXTERNAL_SEMAPHORE_HANDLE_DESC* semHandleDesc);
+using PFN_cuDestroyExternalSemaphore = CUresult (WINAPI*)(CUexternalSemaphore extSem);
+using PFN_cuWaitExternalSemaphoresAsync = CUresult (WINAPI*)(const CUexternalSemaphore* extSemArray, const CUDA_EXTERNAL_SEMAPHORE_WAIT_PARAMS* paramsArray, unsigned int numExtSems, CUstream stream);
+using PFN_cuSignalExternalSemaphoresAsync = CUresult (WINAPI*)(const CUexternalSemaphore* extSemArray, const CUDA_EXTERNAL_SEMAPHORE_SIGNAL_PARAMS* paramsArray, unsigned int numExtSems, CUstream stream);
 
 struct NvCVImage {
 	unsigned int width;
@@ -291,7 +435,18 @@ struct CNvidiaMaxineVSR::Impl
 	PFN_cuEventDestroy CuEventDestroy = nullptr;
 	PFN_cuEventRecord CuEventRecord = nullptr;
 	PFN_cuEventQuery CuEventQuery = nullptr;
+	PFN_cuEventSynchronize CuEventSynchronize = nullptr;
 	PFN_cuEventElapsedTime CuEventElapsedTime = nullptr;
+	PFN_cuMemcpy2DAsync CuMemcpy2DAsync = nullptr;
+	PFN_cuImportExternalMemory CuImportExternalMemory = nullptr;
+	PFN_cuDestroyExternalMemory CuDestroyExternalMemory = nullptr;
+	PFN_cuExternalMemoryGetMappedMipmappedArray CuExternalMemoryGetMappedMipmappedArray = nullptr;
+	PFN_cuMipmappedArrayGetLevel CuMipmappedArrayGetLevel = nullptr;
+	PFN_cuMipmappedArrayDestroy CuMipmappedArrayDestroy = nullptr;
+	PFN_cuImportExternalSemaphore CuImportExternalSemaphore = nullptr;
+	PFN_cuDestroyExternalSemaphore CuDestroyExternalSemaphore = nullptr;
+	PFN_cuWaitExternalSemaphoresAsync CuWaitExternalSemaphoresAsync = nullptr;
+	PFN_cuSignalExternalSemaphoresAsync CuSignalExternalSemaphoresAsync = nullptr;
 
 	PFN_NvVFX_GetVersion NvVFX_GetVersion = nullptr;
 	PFN_NvVFX_CreateEffect NvVFX_CreateEffect = nullptr;
@@ -338,6 +493,9 @@ struct CNvidiaMaxineVSR::Impl
 	double lastGraphicsInputWaitMs = 0.0;
 	bool graphicsInputWaitUsed = false;
 	bool cudaInputUsed = false;
+	bool cudaInputAsyncUsed = false;
+	bool extMemInputUsed = false;
+	bool extMemOutputUsed = false;
 	CRollingTimingWindow<128> graphicsInputWaitTiming;
 	CRollingTimingWindow<128> gpuTiming;
 	unsigned gpuTimingPendingPolls = 0;
@@ -348,6 +506,50 @@ struct CNvidiaMaxineVSR::Impl
 	NvCVImage gpuInput = {};
 	NvCVImage gpuSecond = {};
 	NvCVImage d3dSecond = {};
+	NvCVImage borrowedInput = {};
+	bool cudaInputBound = false;
+	struct PendingCudaInput {
+		CUevent doneEvent = nullptr;
+		std::shared_ptr<const void> owner;
+	};
+	std::vector<PendingCudaInput> pendingCudaInputs;
+	struct ImportedExternalSurface {
+		CUexternalMemory memory = nullptr;
+		CUmipmappedArray mipmapped = nullptr;
+		CUarray array = nullptr;
+		unsigned width = 0;
+		unsigned height = 0;
+		NvCVImage_PixelFormat pixelFormat = NVCV_FORMAT_UNKNOWN;
+		NvCVImage_ComponentType componentType = NVCV_TYPE_UNKNOWN;
+		bool IsValid() const noexcept { return array != nullptr; }
+	};
+	struct ExternalFenceBridge {
+		CComPtr<ID3D11Device> device;
+		CComPtr<ID3D11Fence> d3dToCuda;
+		CComPtr<ID3D11Fence> cudaToD3d;
+		HANDLE hD3dToCuda = nullptr;
+		HANDLE hCudaToD3d = nullptr;
+		CUexternalSemaphore semD3dToCuda = nullptr;
+		CUexternalSemaphore semCudaToD3d = nullptr;
+		uint64_t fenceValue = 0;
+		bool IsReady() const noexcept {
+			return d3dToCuda && cudaToD3d && semD3dToCuda && semCudaToD3d;
+		}
+	};
+	ImportedExternalSurface extInput = {};
+	ImportedExternalSurface extOutput = {};
+	ExternalFenceBridge extFences = {};
+	bool d3dInputRegistered = false;
+	bool d3dSecondRegistered = false;
+	bool d3dOutputRegistered = false;
+	unsigned attachedInputWidth = 0;
+	unsigned attachedInputHeight = 0;
+	NvCVImage_PixelFormat attachedInputFormat = NVCV_FORMAT_UNKNOWN;
+	NvCVImage_ComponentType attachedInputType = NVCV_TYPE_UNKNOWN;
+	unsigned attachedOutputWidth = 0;
+	unsigned attachedOutputHeight = 0;
+	NvCVImage_PixelFormat attachedOutputFormat = NVCV_FORMAT_UNKNOWN;
+	NvCVImage_ComponentType attachedOutputType = NVCV_TYPE_UNKNOWN;
 	int frameGenerationGpu = -1;
 	NvCVImage gpuOutput = {};
 	CComPtr<ID3D11Multithread> d3dMultithread;
@@ -355,11 +557,14 @@ struct CNvidiaMaxineVSR::Impl
 
 	ID3D11Texture2D* inputTexture = nullptr;
 	ID3D11Texture2D* outputTexture = nullptr;
+	bool attachedAllowExtMem = false;
 	unsigned quality = 0;
 	int requestedStrengthPercent = 100;
 	int appliedStrengthPercent = 100;
+	unsigned appliedStrengthMode = 0;
 	bool strengthAvailable = false;
 	bool strengthRejected = false;
+	unsigned strengthRejectedMode = 0;
 	bool runtimeAttempted = false;
 	bool failed = false;
 	MaxineRunFailure runFailure;
@@ -418,7 +623,18 @@ struct CNvidiaMaxineVSR::Impl
 		LoadCudaProc("cuEventDestroy_v2", CuEventDestroy, "cuEventDestroy");
 		LoadCudaProc("cuEventRecord", CuEventRecord);
 		LoadCudaProc("cuEventQuery", CuEventQuery);
+		LoadCudaProc("cuEventSynchronize", CuEventSynchronize);
 		LoadCudaProc("cuEventElapsedTime", CuEventElapsedTime);
+		LoadCudaProc("cuMemcpy2DAsync_v2", CuMemcpy2DAsync);
+		LoadCudaProc("cuImportExternalMemory", CuImportExternalMemory);
+		LoadCudaProc("cuDestroyExternalMemory", CuDestroyExternalMemory);
+		LoadCudaProc("cuExternalMemoryGetMappedMipmappedArray", CuExternalMemoryGetMappedMipmappedArray);
+		LoadCudaProc("cuMipmappedArrayGetLevel", CuMipmappedArrayGetLevel);
+		LoadCudaProc("cuMipmappedArrayDestroy", CuMipmappedArrayDestroy);
+		LoadCudaProc("cuImportExternalSemaphore", CuImportExternalSemaphore);
+		LoadCudaProc("cuDestroyExternalSemaphore", CuDestroyExternalSemaphore);
+		LoadCudaProc("cuWaitExternalSemaphoresAsync", CuWaitExternalSemaphoresAsync);
+		LoadCudaProc("cuSignalExternalSemaphoresAsync", CuSignalExternalSemaphoresAsync);
 		if (!loaded || CuInit(0) != CUDA_SUCCESS) {
 			FreeLibrary(hCudaDriver);
 			hCudaDriver = nullptr;
@@ -438,10 +654,213 @@ struct CNvidiaMaxineVSR::Impl
 			CuEventDestroy = nullptr;
 			CuEventRecord = nullptr;
 			CuEventQuery = nullptr;
+			CuEventSynchronize = nullptr;
 			CuEventElapsedTime = nullptr;
+			CuMemcpy2DAsync = nullptr;
+			CuImportExternalMemory = nullptr;
+			CuDestroyExternalMemory = nullptr;
+			CuExternalMemoryGetMappedMipmappedArray = nullptr;
+			CuMipmappedArrayGetLevel = nullptr;
+			CuMipmappedArrayDestroy = nullptr;
+			CuImportExternalSemaphore = nullptr;
+			CuDestroyExternalSemaphore = nullptr;
+			CuWaitExternalSemaphoresAsync = nullptr;
+			CuSignalExternalSemaphoresAsync = nullptr;
 			return false;
 		}
 		return true;
+	}
+
+	bool CanUseExternalInterop() const noexcept
+	{
+		return streamUsesPrimaryContext && CuMemcpy2DAsync
+			&& CuImportExternalMemory && CuDestroyExternalMemory
+			&& CuExternalMemoryGetMappedMipmappedArray && CuMipmappedArrayGetLevel && CuMipmappedArrayDestroy
+			&& CuImportExternalSemaphore && CuDestroyExternalSemaphore
+			&& CuWaitExternalSemaphoresAsync && CuSignalExternalSemaphoresAsync;
+	}
+
+	void DestroyExternalSurface(ImportedExternalSurface& surface)
+	{
+		if (surface.mipmapped && CuMipmappedArrayDestroy) {
+			CuMipmappedArrayDestroy(surface.mipmapped);
+		}
+		if (surface.memory && CuDestroyExternalMemory) {
+			CuDestroyExternalMemory(surface.memory);
+		}
+		surface = {};
+	}
+
+	void DestroyExternalFences()
+	{
+		if (extFences.semD3dToCuda && CuDestroyExternalSemaphore) {
+			CuDestroyExternalSemaphore(extFences.semD3dToCuda);
+		}
+		if (extFences.semCudaToD3d && CuDestroyExternalSemaphore) {
+			CuDestroyExternalSemaphore(extFences.semCudaToD3d);
+		}
+		if (extFences.hD3dToCuda) {
+			CloseHandle(extFences.hD3dToCuda);
+		}
+		if (extFences.hCudaToD3d) {
+			CloseHandle(extFences.hCudaToD3d);
+		}
+		extFences = {};
+	}
+
+	bool EnsureExternalFences(ID3D11Device* device)
+	{
+		if (!device || !CanUseExternalInterop()) {
+			return false;
+		}
+		if (extFences.IsReady() && extFences.device == device) {
+			return true;
+		}
+		DestroyExternalFences();
+		CComQIPtr<ID3D11Device5> device5(device);
+		if (!device5) {
+			return false;
+		}
+		CComPtr<ID3D11Fence> d3dToCuda;
+		CComPtr<ID3D11Fence> cudaToD3d;
+		HANDLE hIn = nullptr;
+		HANDLE hOut = nullptr;
+		if (FAILED(device5->CreateFence(0, D3D11_FENCE_FLAG_SHARED, IID_PPV_ARGS(&d3dToCuda)))
+				|| FAILED(device5->CreateFence(0, D3D11_FENCE_FLAG_SHARED, IID_PPV_ARGS(&cudaToD3d)))
+				|| FAILED(d3dToCuda->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, &hIn))
+				|| FAILED(cudaToD3d->CreateSharedHandle(nullptr, GENERIC_ALL, nullptr, &hOut))) {
+			if (hIn) CloseHandle(hIn);
+			if (hOut) CloseHandle(hOut);
+			return false;
+		}
+		CUDA_EXTERNAL_SEMAPHORE_HANDLE_DESC descIn = {};
+		descIn.type = CU_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D11_FENCE;
+		descIn.handle.win32.handle = hIn;
+		CUDA_EXTERNAL_SEMAPHORE_HANDLE_DESC descOut = {};
+		descOut.type = CU_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D11_FENCE;
+		descOut.handle.win32.handle = hOut;
+		CUexternalSemaphore semIn = nullptr;
+		CUexternalSemaphore semOut = nullptr;
+		if (CuImportExternalSemaphore(&semIn, &descIn) != CUDA_SUCCESS
+				|| CuImportExternalSemaphore(&semOut, &descOut) != CUDA_SUCCESS) {
+			if (semIn && CuDestroyExternalSemaphore) CuDestroyExternalSemaphore(semIn);
+			if (semOut && CuDestroyExternalSemaphore) CuDestroyExternalSemaphore(semOut);
+			CloseHandle(hIn);
+			CloseHandle(hOut);
+			return false;
+		}
+		extFences.device = device;
+		extFences.d3dToCuda = d3dToCuda;
+		extFences.cudaToD3d = cudaToD3d;
+		extFences.hD3dToCuda = hIn;
+		extFences.hCudaToD3d = hOut;
+		extFences.semD3dToCuda = semIn;
+		extFences.semCudaToD3d = semOut;
+		extFences.fenceValue = 0;
+		return true;
+	}
+
+	bool TryImportSharedTexture(ID3D11Texture2D* texture, bool writable, ImportedExternalSurface& out)
+	{
+		out = {};
+		if (!texture || !CanUseExternalInterop()) {
+			return false;
+		}
+		D3D11_TEXTURE2D_DESC desc = {};
+		texture->GetDesc(&desc);
+		if (!(desc.MiscFlags & D3D11_RESOURCE_MISC_SHARED)
+				|| desc.SampleDesc.Count != 1 || desc.MipLevels != 1 || desc.ArraySize != 1) {
+			return false;
+		}
+		NvCVImage_PixelFormat pixelFormat = NVCV_FORMAT_UNKNOWN;
+		if (desc.Format == DXGI_FORMAT_B8G8R8A8_UNORM) {
+			pixelFormat = NVCV_BGRA;
+		} else if (desc.Format == DXGI_FORMAT_R8G8B8A8_UNORM) {
+			pixelFormat = NVCV_RGBA;
+		} else {
+			return false;
+		}
+		CComPtr<IDXGIResource> dxgiResource;
+		if (FAILED(texture->QueryInterface(IID_PPV_ARGS(&dxgiResource)))) {
+			return false;
+		}
+		HANDLE sharedHandle = nullptr;
+		if (FAILED(dxgiResource->GetSharedHandle(&sharedHandle)) || !sharedHandle) {
+			return false;
+		}
+		CUDA_EXTERNAL_MEMORY_HANDLE_DESC memDesc = {};
+		memDesc.type = CU_EXTERNAL_MEMORY_HANDLE_TYPE_D3D11_RESOURCE_KMT;
+		memDesc.handle.win32.handle = sharedHandle;
+		memDesc.size = static_cast<unsigned long long>(desc.Width) * static_cast<unsigned long long>(desc.Height) * 4ull;
+		memDesc.flags = CUDA_EXTERNAL_MEMORY_DEDICATED;
+		CUDA_EXTERNAL_MEMORY_MIPMAPPED_ARRAY_DESC mipDesc = {};
+		mipDesc.offset = 0;
+		mipDesc.arrayDesc.Width = desc.Width;
+		mipDesc.arrayDesc.Height = desc.Height;
+		mipDesc.arrayDesc.Depth = 0;
+		mipDesc.arrayDesc.Format = CU_AD_FORMAT_UNSIGNED_INT8;
+		mipDesc.arrayDesc.NumChannels = 4;
+		mipDesc.arrayDesc.Flags = writable ? CUDA_ARRAY3D_SURFACE_LDST : 0;
+		mipDesc.numLevels = 1;
+
+		ImportedExternalSurface imported = {};
+		{
+			D3D11InteropLock interopLock(d3dMultithread);
+			if (CuImportExternalMemory(&imported.memory, &memDesc) != CUDA_SUCCESS) {
+				return false;
+			}
+			if (CuExternalMemoryGetMappedMipmappedArray(&imported.mipmapped, imported.memory, &mipDesc) != CUDA_SUCCESS) {
+				DestroyExternalSurface(imported);
+				return false;
+			}
+			if (CuMipmappedArrayGetLevel(&imported.array, imported.mipmapped, 0) != CUDA_SUCCESS || !imported.array) {
+				DestroyExternalSurface(imported);
+				return false;
+			}
+		}
+		imported.width = desc.Width;
+		imported.height = desc.Height;
+		imported.pixelFormat = pixelFormat;
+		imported.componentType = NVCV_U8;
+		out = imported;
+		return true;
+	}
+
+	void DrainPendingCudaInputs(bool waitAll)
+	{
+		if (pendingCudaInputs.empty()) {
+			return;
+		}
+		size_t keep = 0;
+		for (size_t i = 0; i < pendingCudaInputs.size(); ++i) {
+			auto& entry = pendingCudaInputs[i];
+			bool done = true;
+			if (entry.doneEvent) {
+				if (waitAll) {
+					if (CuEventSynchronize) {
+						CuEventSynchronize(entry.doneEvent);
+					} else if (stream && CuStreamSynchronize) {
+						CuStreamSynchronize(stream);
+					}
+					done = true;
+				} else if (CuEventQuery) {
+					done = CuEventQuery(entry.doneEvent) != CUDA_ERROR_NOT_READY;
+				}
+			}
+			if (done) {
+				if (entry.doneEvent && CuEventDestroy) {
+					CuEventDestroy(entry.doneEvent);
+				}
+				entry.doneEvent = nullptr;
+				entry.owner.reset();
+			} else {
+				if (keep != i) {
+					pendingCudaInputs[keep] = std::move(entry);
+				}
+				++keep;
+			}
+		}
+		pendingCudaInputs.resize(keep);
 	}
 
 	bool EnsureGpuTimingEvents()
@@ -869,19 +1288,39 @@ struct CNvidiaMaxineVSR::Impl
 		if (!cudaContext.IsValid()) {
 			return;
 		}
+		if ((extInput.IsValid() || extOutput.IsValid() || !pendingCudaInputs.empty())
+				&& stream && CuStreamSynchronize) {
+			CuStreamSynchronize(stream);
+		}
+		DrainPendingCudaInputs(true);
+		DestroyExternalSurface(extInput);
+		DestroyExternalSurface(extOutput);
+		DestroyExternalFences();
 		{
 			D3D11InteropLock interopLock(d3dMultithread);
 			if (NvCVImage_Dealloc) {
-				NvCVImage_Dealloc(&d3dInput);
-				NvCVImage_Dealloc(&d3dSecond);
-				NvCVImage_Dealloc(&d3dOutput);
+				if (d3dInputRegistered) NvCVImage_Dealloc(&d3dInput);
+				if (d3dSecondRegistered) NvCVImage_Dealloc(&d3dSecond);
+				if (d3dOutputRegistered) NvCVImage_Dealloc(&d3dOutput);
 			}
 		}
 		d3dInput = {};
 		d3dSecond = {};
 		d3dOutput = {};
+		d3dInputRegistered = false;
+		d3dSecondRegistered = false;
+		d3dOutputRegistered = false;
+		attachedInputWidth = 0;
+		attachedInputHeight = 0;
+		attachedInputFormat = NVCV_FORMAT_UNKNOWN;
+		attachedInputType = NVCV_TYPE_UNKNOWN;
+		attachedOutputWidth = 0;
+		attachedOutputHeight = 0;
+		attachedOutputFormat = NVCV_FORMAT_UNKNOWN;
+		attachedOutputType = NVCV_TYPE_UNKNOWN;
 		inputTexture = nullptr;
 		outputTexture = nullptr;
+		attachedAllowExtMem = false;
 		graphicsInputCompletion.Clear();
 		d3dMultithread.Release();
 	}
@@ -908,9 +1347,9 @@ struct CNvidiaMaxineVSR::Impl
 		ReleaseGpuImages();
 	}
 
-	bool AttachD3DImages(ID3D11Texture2D* input, ID3D11Texture2D* output)
+	bool AttachD3DImages(ID3D11Texture2D* input, ID3D11Texture2D* output, bool allowExternalMemory = false)
 	{
-		if (inputTexture == input && outputTexture == output) {
+		if (inputTexture == input && outputTexture == output && attachedAllowExtMem == allowExternalMemory) {
 			return true;
 		}
 
@@ -941,14 +1380,30 @@ struct CNvidiaMaxineVSR::Impl
 		}
 		d3dMultithread->SetMultithreadProtected(TRUE);
 
+		if (allowExternalMemory && EnsureExternalFences(inputDevice)) {
+			TryImportSharedTexture(input, false, extInput);
+			TryImportSharedTexture(output, true, extOutput);
+			if (!extInput.IsValid() && !extOutput.IsValid()) {
+				DestroyExternalFences();
+			}
+		}
+
 		NvCV_Status code = NVCV_SUCCESS;
-		bool inputInitialized = false;
-		{
+		bool inputInitialized = extInput.IsValid();
+		if (!extInput.IsValid() || !extOutput.IsValid()) {
 			D3D11InteropLock interopLock(d3dMultithread);
-			code = NvCVImage_InitFromD3D11Texture(&d3dInput, input);
-			if (code == NVCV_SUCCESS) {
-				inputInitialized = true;
+			if (!extInput.IsValid()) {
+				code = NvCVImage_InitFromD3D11Texture(&d3dInput, input);
+				if (code == NVCV_SUCCESS) {
+					d3dInputRegistered = true;
+					inputInitialized = true;
+				}
+			}
+			if (code == NVCV_SUCCESS && !extOutput.IsValid()) {
 				code = NvCVImage_InitFromD3D11Texture(&d3dOutput, output);
+				if (code == NVCV_SUCCESS) {
+					d3dOutputRegistered = true;
+				}
 			}
 		}
 		if (code != NVCV_SUCCESS) {
@@ -958,26 +1413,48 @@ struct CNvidiaMaxineVSR::Impl
 			return false;
 		}
 
-		const auto is8Bit = [](const NvCVImage& image) {
-			return (image.pixelFormat == NVCV_RGBA || image.pixelFormat == NVCV_BGRA)
-				&& image.componentType == NVCV_U8 && image.planar == NVCV_INTERLEAVED;
+		const auto is8Bit = [](NvCVImage_PixelFormat pf, NvCVImage_ComponentType ct, unsigned planar) {
+			return (pf == NVCV_RGBA || pf == NVCV_BGRA)
+				&& ct == NVCV_U8 && planar == NVCV_INTERLEAVED;
 		};
-		const auto is10Bit = [](ID3D11Texture2D* texture, const NvCVImage& image) {
+		const auto is10Bit = [](ID3D11Texture2D* texture, NvCVImage_ComponentType ct, unsigned planar) {
 			D3D11_TEXTURE2D_DESC desc = {};
 			texture->GetDesc(&desc);
 			return desc.Format == DXGI_FORMAT_R10G10B10A2_UNORM
-				&& image.componentType == NVCV_P32 && image.planar == NVCV_INTERLEAVED;
+				&& ct == NVCV_P32 && planar == NVCV_INTERLEAVED;
 		};
-		if (!(is8Bit(d3dInput) && is8Bit(d3dOutput))
-				&& !(is10Bit(input, d3dInput) && is10Bit(output, d3dOutput))) {
+
+		const unsigned inW = extInput.IsValid() ? extInput.width : d3dInput.width;
+		const unsigned inH = extInput.IsValid() ? extInput.height : d3dInput.height;
+		const NvCVImage_PixelFormat inFmt = extInput.IsValid() ? extInput.pixelFormat : d3dInput.pixelFormat;
+		const NvCVImage_ComponentType inType = extInput.IsValid() ? extInput.componentType : d3dInput.componentType;
+		const unsigned inPlanar = extInput.IsValid() ? NVCV_INTERLEAVED : d3dInput.planar;
+
+		const unsigned outW = extOutput.IsValid() ? extOutput.width : d3dOutput.width;
+		const unsigned outH = extOutput.IsValid() ? extOutput.height : d3dOutput.height;
+		const NvCVImage_PixelFormat outFmt = extOutput.IsValid() ? extOutput.pixelFormat : d3dOutput.pixelFormat;
+		const NvCVImage_ComponentType outType = extOutput.IsValid() ? extOutput.componentType : d3dOutput.componentType;
+		const unsigned outPlanar = extOutput.IsValid() ? NVCV_INTERLEAVED : d3dOutput.planar;
+
+		if (!(is8Bit(inFmt, inType, inPlanar) && is8Bit(outFmt, outType, outPlanar))
+				&& !(is10Bit(input, inType, inPlanar) && is10Bit(output, outType, outPlanar))) {
 			status = L"Maxine requires matching 8-bit RGBA/BGRA or packed 10-bit RGB textures";
 			DLog(L"NVIDIA Maxine VSR: {}", status);
 			ReleaseD3DImages();
 			return false;
 		}
 
+		attachedInputWidth = inW;
+		attachedInputHeight = inH;
+		attachedInputFormat = inFmt;
+		attachedInputType = inType;
+		attachedOutputWidth = outW;
+		attachedOutputHeight = outH;
+		attachedOutputFormat = outFmt;
+		attachedOutputType = outType;
 		inputTexture = input;
 		outputTexture = output;
+		attachedAllowExtMem = allowExternalMemory;
 		return true;
 	}
 
@@ -991,16 +1468,16 @@ struct CNvidiaMaxineVSR::Impl
 			return false;
 		}
 
-		NvCV_Status code = NvCVImage_Alloc(&gpuInput, d3dInput.width, d3dInput.height, d3dInput.pixelFormat,
-			d3dInput.componentType, NVCV_INTERLEAVED, NVCV_GPU, 32);
+		NvCV_Status code = NvCVImage_Alloc(&gpuInput, attachedInputWidth, attachedInputHeight, attachedInputFormat,
+			attachedInputType, NVCV_INTERLEAVED, NVCV_GPU, 32);
 		if (code != NVCV_SUCCESS) {
 			SetError(L"NvCVImage_Alloc(input)", code);
 			ReleaseGpuImages();
 			return false;
 		}
 
-		code = NvCVImage_Alloc(&gpuOutput, d3dOutput.width, d3dOutput.height, d3dOutput.pixelFormat,
-			d3dOutput.componentType, NVCV_INTERLEAVED, NVCV_GPU, 32);
+		code = NvCVImage_Alloc(&gpuOutput, attachedOutputWidth, attachedOutputHeight, attachedOutputFormat,
+			attachedOutputType, NVCV_INTERLEAVED, NVCV_GPU, 32);
 		if (code != NVCV_SUCCESS) {
 			SetError(L"NvCVImage_Alloc(output)", code);
 			ReleaseGpuImages();
@@ -1023,16 +1500,24 @@ struct CNvidiaMaxineVSR::Impl
 			std::lock_guard cudaLifecycleLock(SharedCudaLifecycleMutex());
 			PrimaryCudaContextScope cudaContext(*this);
 			if (cudaContext.IsValid()) {
+				if (stream && CuStreamSynchronize) {
+					CuStreamSynchronize(stream);
+				}
+				DrainPendingCudaInputs(true);
 				NvVFX_DestroyEffect(effect);
 			}
 		}
 		effect = nullptr;
+		cudaInputBound = false;
+		borrowedInput = {};
 		ReleaseImages();
 		DestroyEffectStream();
 		quality = 0;
 		appliedStrengthPercent = 100;
+		appliedStrengthMode = 0;
 		strengthAvailable = false;
 		strengthRejected = false;
+		strengthRejectedMode = 0;
 		failed = false;
 		effectAdapterLuid = {};
 		effectAdapterLuidValid = false;
@@ -1078,7 +1563,18 @@ struct CNvidiaMaxineVSR::Impl
 		CuEventDestroy = nullptr;
 		CuEventRecord = nullptr;
 		CuEventQuery = nullptr;
+		CuEventSynchronize = nullptr;
 		CuEventElapsedTime = nullptr;
+		CuMemcpy2DAsync = nullptr;
+		CuImportExternalMemory = nullptr;
+		CuDestroyExternalMemory = nullptr;
+		CuExternalMemoryGetMappedMipmappedArray = nullptr;
+		CuMipmappedArrayGetLevel = nullptr;
+		CuMipmappedArrayDestroy = nullptr;
+		CuImportExternalSemaphore = nullptr;
+		CuDestroyExternalSemaphore = nullptr;
+		CuWaitExternalSemaphoresAsync = nullptr;
+		CuSignalExternalSemaphoresAsync = nullptr;
 		runtimeDirectory.clear();
 		runtimeInfo.clear();
 	}
@@ -1250,17 +1746,19 @@ struct CNvidiaMaxineVSR::Impl
 	bool UpdateStrength(unsigned mode, int percent)
 	{
 		requestedStrengthPercent = std::clamp(percent, 0, 100);
-		const bool aiUpscale = (mode >= 1 && mode <= 4) || (mode >= 16 && mode <= 19) || IsMaxineStreamingMode(mode);
-		if (!aiUpscale || !NvVFX_SetF32 || strengthRejected
+		const bool supportedMode = MaxineModeSupportsNativeStrength(mode);
+		if (!supportedMode || !NvVFX_SetF32
+				|| (strengthRejected && strengthRejectedMode == mode)
 				|| ((sdkVersion >> 24) & 0xff) != 1 || ((sdkVersion >> 16) & 0xff) < 3) {
 			strengthAvailable = false;
 			return true;
 		}
-		if (strengthAvailable && appliedStrengthPercent == requestedStrengthPercent) {
+		if (strengthAvailable && appliedStrengthPercent == requestedStrengthPercent
+				&& appliedStrengthMode == mode) {
 			return true;
 		}
 		// A setting update must not change a still-running effect's parameters.
-		// This wait occurs only on creation/strength changes, never each frame.
+		// This wait occurs only on creation/strength/mode changes, never each frame.
 		if (CuStreamSynchronize && CuStreamSynchronize(stream) != CUDA_SUCCESS) {
 			status = L"Could not complete Maxine before updating VSR strength";
 			return false;
@@ -1268,6 +1766,7 @@ struct CNvidiaMaxineVSR::Impl
 		const NvCV_Status code = NvVFX_SetF32(effect, "Strength", requestedStrengthPercent / 100.0f);
 		if (code == -2) {
 			strengthRejected = true;
+			strengthRejectedMode = mode;
 			strengthAvailable = false;
 			return true;
 		}
@@ -1276,12 +1775,13 @@ struct CNvidiaMaxineVSR::Impl
 			return false;
 		}
 		appliedStrengthPercent = requestedStrengthPercent;
+		appliedStrengthMode = mode;
 		strengthAvailable = true;
 		return true;
 	}
 
 	bool EnsureEffect(ID3D11Texture2D* input, ID3D11Texture2D* output, unsigned requestedMode,
-			int requestedGPU, MaxineRunBinding& runBinding)
+			int requestedGPU, MaxineRunBinding& runBinding, bool allowExternalMemory)
 	{
 		if (modelLoadThread.joinable()) {
 			// Do not wait under the renderer lock. The caller draws the current
@@ -1330,20 +1830,20 @@ struct CNvidiaMaxineVSR::Impl
 		}
 
 		if (effect) {
-			if (!AttachD3DImages(input, output)) {
+			if (!AttachD3DImages(input, output, allowExternalMemory)) {
 				ResetEffect();
 				failed = true;
 				return false;
 			}
 
-			const bool gpuImagesMatch = gpuInput.width == d3dInput.width
-				&& gpuInput.height == d3dInput.height
-				&& gpuInput.pixelFormat == d3dInput.pixelFormat
-				&& gpuInput.componentType == d3dInput.componentType
-				&& gpuOutput.width == d3dOutput.width
-				&& gpuOutput.height == d3dOutput.height
-				&& gpuOutput.pixelFormat == d3dOutput.pixelFormat
-				&& gpuOutput.componentType == d3dOutput.componentType;
+			const bool gpuImagesMatch = gpuInput.width == attachedInputWidth
+				&& gpuInput.height == attachedInputHeight
+				&& gpuInput.pixelFormat == attachedInputFormat
+				&& gpuInput.componentType == attachedInputType
+				&& gpuOutput.width == attachedOutputWidth
+				&& gpuOutput.height == attachedOutputHeight
+				&& gpuOutput.pixelFormat == attachedOutputFormat
+				&& gpuOutput.componentType == attachedOutputType;
 			const bool qualityMatches = quality == requestedMode;
 
 			if (gpuImagesMatch && qualityMatches) {
@@ -1359,6 +1859,11 @@ struct CNvidiaMaxineVSR::Impl
 			}
 
 			if (!gpuImagesMatch) {
+				if (stream && CuStreamSynchronize) {
+					CuStreamSynchronize(stream);
+				}
+				DrainPendingCudaInputs(true);
+				cudaInputBound = false;
 				if (!AllocateGpuImages()) {
 					ResetEffect();
 					failed = true;
@@ -1376,6 +1881,9 @@ struct CNvidiaMaxineVSR::Impl
 			}
 
 			if (effect && !qualityMatches) {
+				if (stream && CuStreamSynchronize) {
+					CuStreamSynchronize(stream);
+				}
 				const NvCV_Status code = NvVFX_SetU32(effect, "QualityLevel", requestedMode);
 				if (code != NVCV_SUCCESS) {
 					SetError(L"NvVFX_SetU32(QualityLevel)", code);
@@ -1401,7 +1909,7 @@ struct CNvidiaMaxineVSR::Impl
 			return false;
 		}
 
-		if (!AttachD3DImages(input, output)) {
+		if (!AttachD3DImages(input, output, allowExternalMemory)) {
 			ResetEffect();
 			failed = true;
 			return false;
@@ -1516,45 +2024,64 @@ struct CNvidiaMaxineVSR::Impl
 #endif // _WIN64
 };
 
-static bool MaxineGpuSupports(int gpuIndex, bool frameGeneration)
-{
 #ifdef _WIN64
-	// CUDA ordinals match the Maxine GPU picker. Auto can choose any CUDA
-	// adapter, so require a supported explicit selection on mixed systems.
-	static const auto capabilities = [] {
-		std::vector<int> devices;
+struct MaxineCudaDeviceInfo {
+	int computeCapability = 0;
+	uint64_t totalVramBytes = 0;
+};
+
+static const std::vector<MaxineCudaDeviceInfo>& GetMaxineCudaDevices()
+{
+	static const auto devices = [] {
+		std::vector<MaxineCudaDeviceInfo> list;
 		const HMODULE driver = LoadLibraryExW(L"nvcuda.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
-		if (!driver) return devices;
+		if (!driver) return list;
 		const auto init = reinterpret_cast<int (WINAPI*)(unsigned)>(GetProcAddress(driver, "cuInit"));
 		const auto getCount = reinterpret_cast<int (WINAPI*)(int*)>(GetProcAddress(driver, "cuDeviceGetCount"));
 		const auto getDevice = reinterpret_cast<int (WINAPI*)(int*, int)>(GetProcAddress(driver, "cuDeviceGet"));
 		const auto getAttribute = reinterpret_cast<int (WINAPI*)(int*, int, int)>(GetProcAddress(driver, "cuDeviceGetAttribute"));
+		const auto getTotalMem = reinterpret_cast<int (WINAPI*)(size_t*, int)>(GetProcAddress(driver, "cuDeviceTotalMem_v2"));
 		int count = 0;
 		if (init && getCount && getDevice && getAttribute && init(0) == 0 && getCount(&count) == 0) {
 			for (int ordinal = 0; ordinal < count; ++ordinal) {
 				int device = 0;
 				int major = 0;
 				int minor = 0;
+				size_t memBytes = 0;
 				constexpr int computeCapabilityMajor = 75; // CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR
 				constexpr int computeCapabilityMinor = 76;
+				MaxineCudaDeviceInfo info{};
 				if (getDevice(&device, ordinal) == 0 && getAttribute(&major, computeCapabilityMajor, device) == 0
 						&& getAttribute(&minor, computeCapabilityMinor, device) == 0) {
-					devices.push_back(major * 10 + minor);
-				} else {
-					devices.push_back(0);
+					info.computeCapability = major * 10 + minor;
+					if (getTotalMem && getTotalMem(&memBytes, device) == 0) {
+						info.totalVramBytes = static_cast<uint64_t>(memBytes);
+					}
 				}
+				list.push_back(info);
 			}
 		}
 		FreeLibrary(driver);
-		return devices;
+		return list;
 	}();
-	const auto supported = [frameGeneration](int capability) {
+	return devices;
+}
+#endif
+
+static bool MaxineGpuSupports(int gpuIndex, bool frameGeneration)
+{
+#ifdef _WIN64
+	// CUDA ordinals match the Maxine GPU picker. Auto can choose any CUDA
+	// adapter, so require a supported explicit selection on mixed systems.
+	const auto& devices = GetMaxineCudaDevices();
+	const auto supported = [frameGeneration](const MaxineCudaDeviceInfo& info) {
+		const int capability = info.computeCapability;
 		return frameGeneration ? capability == 89 || capability / 10 == 12 : capability >= 80;
 	};
 	if (gpuIndex >= 0) {
-		return static_cast<size_t>(gpuIndex) < capabilities.size() && supported(capabilities[gpuIndex]);
+		return static_cast<size_t>(gpuIndex) < devices.size() && supported(devices[gpuIndex]);
 	}
-	return !capabilities.empty() && std::all_of(capabilities.begin(), capabilities.end(), supported);
+	return !devices.empty() && std::all_of(devices.begin(), devices.end(), supported);
 #else
 	UNREFERENCED_PARAMETER(gpuIndex);
 	UNREFERENCED_PARAMETER(frameGeneration);
@@ -1564,6 +2091,42 @@ static bool MaxineGpuSupports(int gpuIndex, bool frameGeneration)
 
 bool MaxineSupportsStreamingVSR(int gpuIndex) { return MaxineGpuSupports(gpuIndex, false); }
 bool MaxineSupportsFrameGeneration(int gpuIndex) { return MaxineGpuSupports(gpuIndex, true); }
+
+bool MaxineGetGpuInfo(int gpuIndex, int& computeCapability, uint64_t& totalVramBytes)
+{
+	computeCapability = 0;
+	totalVramBytes = 0;
+#ifdef _WIN64
+	const auto& devices = GetMaxineCudaDevices();
+	if (devices.empty()) {
+		return false;
+	}
+	if (gpuIndex >= 0) {
+		if (static_cast<size_t>(gpuIndex) >= devices.size()) {
+			return false;
+		}
+		computeCapability = devices[gpuIndex].computeCapability;
+		totalVramBytes = devices[gpuIndex].totalVramBytes;
+		return computeCapability > 0;
+	}
+	// Auto GPU selection: if any CUDA device is an 8 GB-class Turing GPU,
+	// report it conservatively so the M19 oversampling guard protects it.
+	for (const auto& info : devices) {
+		if (info.computeCapability >= 70 && info.computeCapability < 80
+				&& info.totalVramBytes > 0 && info.totalVramBytes <= 9ull * 1024ull * 1024ull * 1024ull) {
+			computeCapability = info.computeCapability;
+			totalVramBytes = info.totalVramBytes;
+			return true;
+		}
+	}
+	computeCapability = devices[0].computeCapability;
+	totalVramBytes = devices[0].totalVramBytes;
+	return computeCapability > 0;
+#else
+	UNREFERENCED_PARAMETER(gpuIndex);
+	return false;
+#endif
+}
 
 CNvidiaMaxineVSR::CNvidiaMaxineVSR()
 	: m_impl(std::make_unique<Impl>())
@@ -1652,7 +2215,7 @@ bool CNvidiaMaxineVSR::GenerateFrame(ID3D11Texture2D* first, ID3D11Texture2D* se
 			return fail(L"Maxine Frame Generation CUDA adapter", -1);
 		}
 	}
-	if (!vfg.AttachD3DImages(first, output)) return fail(L"Maxine Frame Generation D3D11 textures", -1);
+	if (!vfg.AttachD3DImages(first, output, false)) return fail(L"Maxine Frame Generation D3D11 textures", -1);
 	Impl::PrimaryCudaContextScope cudaContext(vfg);
 	if (!cudaContext.IsValid()) return fail(L"Maxine Frame Generation CUDA context", -1);
 	const auto width = vfg.d3dInput.width;
@@ -1665,6 +2228,9 @@ bool CNvidiaMaxineVSR::GenerateFrame(ID3D11Texture2D* first, ID3D11Texture2D* se
 	{
 		D3D11InteropLock lock(vfg.d3dMultithread);
 		code = vfg.NvCVImage_InitFromD3D11Texture(&vfg.d3dSecond, second);
+		if (code == NVCV_SUCCESS) {
+			vfg.d3dSecondRegistered = true;
+		}
 	}
 	if (code != NVCV_SUCCESS || vfg.d3dSecond.width != width || vfg.d3dSecond.height != height
 			|| vfg.d3dSecond.pixelFormat != vfg.d3dInput.pixelFormat
@@ -1744,13 +2310,17 @@ bool CNvidiaMaxineVSR::Process(
 	bool throttleGpuQueue,
 	bool waitForD3DInput,
 	const MpcvrRifeCudaOutput* cudaInput,
-	int strengthPercent)
+	int strengthPercent,
+	std::shared_ptr<const void> cudaInputKeepAlive)
 {
 #ifdef _WIN64
 	const auto started = std::chrono::steady_clock::now();
 	m_impl->lastGraphicsInputWaitMs = 0.0;
 	m_impl->graphicsInputWaitUsed = false;
 	m_impl->cudaInputUsed = false;
+	m_impl->cudaInputAsyncUsed = false;
+	m_impl->extMemInputUsed = false;
+	m_impl->extMemOutputUsed = false;
 	auto Finish = [&](bool result) {
 		m_impl->lastProcessTimeMs = std::chrono::duration<double, std::milli>(
 			std::chrono::steady_clock::now() - started).count();
@@ -1775,18 +2345,30 @@ bool CNvidiaMaxineVSR::Process(
 	MaxineRunBinding runBinding{
 		{inputDesc.Width, inputDesc.Height}, {outputDesc.Width, outputDesc.Height}, mode, gpuIndex, 0};
 
+	const bool isSameSize = outputDesc.Width == inputDesc.Width && outputDesc.Height == inputDesc.Height;
 	if (upscaleMode) {
-		if (outputDesc.Width <= inputDesc.Width && outputDesc.Height <= inputDesc.Height) {
+		if (outputDesc.Width < inputDesc.Width || outputDesc.Height < inputDesc.Height) {
+			m_impl->status = L"VSR output cannot be smaller than the input";
+			return Finish(false);
+		}
+		if (isSameSize && !MaxineModeSupportsSameSize(mode)) {
 			m_impl->status = L"VSR output must be larger than the input";
 			return Finish(false);
 		}
 	}
-	else if (inputDesc.Width != outputDesc.Width || inputDesc.Height != outputDesc.Height) {
+	else if (!isSameSize) {
 		m_impl->status = L"Denoise and deblur require equal input and output sizes";
 		return Finish(false);
 	}
 
-	if (!m_impl->EnsureEffect(pInputTexture, pOutputTexture, mode, gpuIndex, runBinding)) {
+	const bool allowExternalMemory = !releaseD3DImagesAfterRun;
+	if (!m_impl->EnsureEffect(pInputTexture, pOutputTexture, mode, gpuIndex, runBinding, allowExternalMemory)) {
+		return Finish(false);
+	}
+
+	if (upscaleMode && isSameSize
+			&& (((m_impl->sdkVersion >> 24) & 0xff) != 1 || ((m_impl->sdkVersion >> 16) & 0xff) < 3)) {
+		m_impl->status = L"Same-resolution VSR requires Maxine SDK 1.3 or newer";
 		return Finish(false);
 	}
 
@@ -1804,7 +2386,7 @@ bool CNvidiaMaxineVSR::Process(
 		return Finish(false);
 	}
 
-	NvCVImage borrowedInput{};
+	NvCVImage stagedBorrowedInput{};
 	if (cudaInput) {
 		// The tested 1.2 nonblocking and 1.3 blocking streams order all input
 		// reads before lease release; future SDKs retain the D3D route.
@@ -1830,16 +2412,23 @@ bool CNvidiaMaxineVSR::Process(
 			m_impl->status = L"CUDA input is incompatible with this Maxine runtime or GPU";
 			return Finish(false);
 		}
-		borrowedInput = m_impl->gpuInput;
+		stagedBorrowedInput = m_impl->gpuInput;
 		m_impl->cudaInputUsed = true;
-		borrowedInput.pitch = static_cast<int>(cudaInput->pitch);
-		borrowedInput.pixels = cudaInput->pixels;
-		borrowedInput.deletePtr = nullptr;
-		borrowedInput.deleteProc = nullptr;
-		borrowedInput.bufferBytes = 0;
+		stagedBorrowedInput.pitch = static_cast<int>(cudaInput->pitch);
+		stagedBorrowedInput.pixels = cudaInput->pixels;
+		stagedBorrowedInput.deletePtr = nullptr;
+		stagedBorrowedInput.deleteProc = nullptr;
+		stagedBorrowedInput.bufferBytes = 0;
 	}
 
-	if (waitForD3DInput && !cudaInput) {
+	CComQIPtr<ID3D11DeviceContext4> context4(pDeviceContext);
+	const bool extFencesReady = m_impl->extFences.IsReady() && context4 != nullptr;
+	const bool useExtIn = !cudaInput && m_impl->extInput.IsValid() && extFencesReady;
+	const bool useExtOut = m_impl->extOutput.IsValid() && extFencesReady;
+	m_impl->extMemInputUsed = useExtIn;
+	m_impl->extMemOutputUsed = useExtOut;
+
+	if (waitForD3DInput && !cudaInput && !useExtIn) {
 		m_impl->graphicsInputWaitUsed = true;
 		const auto waitStarted = std::chrono::steady_clock::now();
 		const HRESULT readyHr = m_impl->WaitForGraphicsInput(pDeviceContext);
@@ -1855,6 +2444,25 @@ bool CNvidiaMaxineVSR::Process(
 			return Finish(false);
 		}
 	}
+
+	uint64_t extFenceValue = 0;
+	if (useExtIn || useExtOut) {
+		D3D11InteropLock interopLock(m_impl->d3dMultithread);
+		ID3D11ShaderResourceView* nullViews[3] = {};
+		pDeviceContext->PSSetShaderResources(0, std::size(nullViews), nullViews);
+		pDeviceContext->OMSetRenderTargets(0, nullptr, nullptr);
+		extFenceValue = m_impl->extFences.fenceValue + 1;
+		const HRESULT signalHr = context4->Signal(m_impl->extFences.d3dToCuda, extFenceValue);
+		if (FAILED(signalHr)) {
+			m_impl->status = std::format(L"D3D external fence signal failed: {}", HR2Str(signalHr));
+			return Finish(false);
+		}
+		m_impl->extFences.fenceValue = extFenceValue;
+		pDeviceContext->Flush();
+	}
+
+	// Release any previously completed async RIFE CUDA input leases before launch.
+	m_impl->DrainPendingCudaInputs(false);
 
 	// Maxine runs asynchronously on its own low-priority CUDA stream. During
 	// RIFE presentation, allowing several VSR passes to accumulate on that
@@ -1873,51 +2481,143 @@ bool CNvidiaMaxineVSR::Process(
 			m_impl->status = L"Could not throttle the Maxine CUDA queue";
 			return Finish(false);
 		}
+		m_impl->DrainPendingCudaInputs(false);
 	}
-	const bool gpuTimingStarted = m_impl->BeginGpuTiming();
+
+	// Cap retained in-flight RIFE leases well below MPCVR_RIFE_CUDA_OUTPUT_SLOTS (8),
+	// and ensure no prior in-flight NvVFX_Run still references m_impl->borrowedInput
+	// before mutating it or rebinding SrcImage0.
+	if (!m_impl->pendingCudaInputs.empty()
+			&& (m_impl->pendingCudaInputs.size() >= 2 || m_impl->cudaInputBound)) {
+		m_impl->DrainPendingCudaInputs(true);
+	}
 
 	bool inputMapped = false;
 	bool outputMapped = false;
-	const wchar_t* failedOperation = L"NvCVImage_MapResource(input)";
+	const wchar_t* failedOperation = L"NvVFX_SetImage(input)";
 	NvCV_Status code = NVCV_SUCCESS;
 	if (cudaInput) {
+		m_impl->borrowedInput = stagedBorrowedInput;
 		failedOperation = L"NvVFX_SetImage(CUDA input)";
-		code = m_impl->NvVFX_SetImage(m_impl->effect, "SrcImage0", &borrowedInput);
+		code = m_impl->NvVFX_SetImage(m_impl->effect, "SrcImage0", &m_impl->borrowedInput);
+		if (code == NVCV_SUCCESS) {
+			m_impl->cudaInputBound = true;
+		}
+	} else if (m_impl->cudaInputBound) {
+		failedOperation = L"NvVFX_SetImage(restore input)";
+		code = m_impl->NvVFX_SetImage(m_impl->effect, "SrcImage0", &m_impl->gpuInput);
+		if (code == NVCV_SUCCESS) {
+			m_impl->cudaInputBound = false;
+		}
 	}
-	{
+
+	if (code == NVCV_SUCCESS && useExtIn) {
+		CUDA_EXTERNAL_SEMAPHORE_WAIT_PARAMS waitParams = {};
+		waitParams.params.fence.value = extFenceValue;
+		if (m_impl->CuWaitExternalSemaphoresAsync(&m_impl->extFences.semD3dToCuda, &waitParams, 1, m_impl->stream) != CUDA_SUCCESS) {
+			code = -1;
+			failedOperation = L"cuWaitExternalSemaphoresAsync(input)";
+		}
+	}
+
+	const bool gpuTimingStarted = code == NVCV_SUCCESS && m_impl->BeginGpuTiming();
+
+	const bool needLegacyMapIn = !cudaInput && !useExtIn;
+	const bool needLegacyMapOut = !useExtOut;
+	if (code == NVCV_SUCCESS && (needLegacyMapIn || needLegacyMapOut)) {
 		D3D11InteropLock interopLock(m_impl->d3dMultithread);
 		ID3D11ShaderResourceView* nullViews[3] = {};
 		pDeviceContext->PSSetShaderResources(0, std::size(nullViews), nullViews);
 		pDeviceContext->OMSetRenderTargets(0, nullptr, nullptr);
 
-		if (code == NVCV_SUCCESS && !cudaInput) {
+		if (needLegacyMapIn) {
+			failedOperation = L"NvCVImage_MapResource(input)";
 			code = m_impl->NvCVImage_MapResource(&m_impl->d3dInput, m_impl->stream);
 			inputMapped = code == NVCV_SUCCESS;
 		}
-		if (code == NVCV_SUCCESS) {
+		if (code == NVCV_SUCCESS && needLegacyMapOut) {
 			failedOperation = L"NvCVImage_MapResource(output)";
 			code = m_impl->NvCVImage_MapResource(&m_impl->d3dOutput, m_impl->stream);
+			outputMapped = code == NVCV_SUCCESS;
 		}
 	}
-	if (code == NVCV_SUCCESS) {
-		outputMapped = true;
-		if (!cudaInput) {
+
+	if (code == NVCV_SUCCESS && !cudaInput) {
+		if (useExtIn) {
+			CUDA_MEMCPY2D copyIn = {};
+			copyIn.srcMemoryType = CU_MEMORYTYPE_ARRAY;
+			copyIn.srcArray = m_impl->extInput.array;
+			copyIn.dstMemoryType = CU_MEMORYTYPE_DEVICE;
+			copyIn.dstDevice = reinterpret_cast<CUdeviceptr>(m_impl->gpuInput.pixels);
+			copyIn.dstPitch = static_cast<size_t>(m_impl->gpuInput.pitch);
+			copyIn.WidthInBytes = static_cast<size_t>(m_impl->extInput.width) * 4u;
+			copyIn.Height = static_cast<size_t>(m_impl->extInput.height);
+			if (m_impl->CuMemcpy2DAsync(&copyIn, m_impl->stream) != CUDA_SUCCESS) {
+				code = -1;
+				failedOperation = L"cuMemcpy2DAsync(input)";
+			}
+		} else {
 			failedOperation = L"NvCVImage_Transfer(input)";
 			code = m_impl->NvCVImage_Transfer(&m_impl->d3dInput, &m_impl->gpuInput, 1.0f, m_impl->stream, nullptr);
 		}
 	}
+
 	if (code == NVCV_SUCCESS) {
 		failedOperation = L"NvVFX_Run";
 		code = m_impl->NvVFX_Run(m_impl->effect, 0);
 	}
+
+	bool cudaInputAsyncRetired = false;
+	if (code == NVCV_SUCCESS && cudaInput && cudaInputKeepAlive
+			&& m_impl->CuEventCreate && m_impl->CuEventRecord && m_impl->CuEventQuery
+			&& m_impl->CuEventSynchronize && m_impl->CuEventDestroy) {
+		CUevent doneEvent = nullptr;
+		if (m_impl->CuEventCreate(&doneEvent, CU_EVENT_DISABLE_TIMING) == CUDA_SUCCESS && doneEvent) {
+			if (m_impl->CuEventRecord(doneEvent, m_impl->stream) == CUDA_SUCCESS) {
+				m_impl->pendingCudaInputs.push_back({doneEvent, std::move(cudaInputKeepAlive)});
+				cudaInputAsyncRetired = true;
+				m_impl->cudaInputAsyncUsed = true;
+			} else {
+				m_impl->CuEventDestroy(doneEvent);
+			}
+		}
+	}
+
 	if (code == NVCV_SUCCESS) {
-		failedOperation = L"NvCVImage_Transfer(output)";
-		code = m_impl->NvCVImage_Transfer(&m_impl->gpuOutput, &m_impl->d3dOutput, 1.0f, m_impl->stream, nullptr);
+		if (useExtOut) {
+			if (!useExtIn) {
+				// Order output write after the previous frame's D3D11 shader read of
+				// this shared output texture while allowing NvVFX_Run to overlap presentation.
+				CUDA_EXTERNAL_SEMAPHORE_WAIT_PARAMS waitParams = {};
+				waitParams.params.fence.value = extFenceValue;
+				if (m_impl->CuWaitExternalSemaphoresAsync(&m_impl->extFences.semD3dToCuda, &waitParams, 1, m_impl->stream) != CUDA_SUCCESS) {
+					code = -1;
+					failedOperation = L"cuWaitExternalSemaphoresAsync(output)";
+				}
+			}
+			if (code == NVCV_SUCCESS) {
+				CUDA_MEMCPY2D copyOut = {};
+				copyOut.srcMemoryType = CU_MEMORYTYPE_DEVICE;
+				copyOut.srcDevice = reinterpret_cast<CUdeviceptr>(m_impl->gpuOutput.pixels);
+				copyOut.srcPitch = static_cast<size_t>(m_impl->gpuOutput.pitch);
+				copyOut.dstMemoryType = CU_MEMORYTYPE_ARRAY;
+				copyOut.dstArray = m_impl->extOutput.array;
+				copyOut.WidthInBytes = static_cast<size_t>(m_impl->extOutput.width) * 4u;
+				copyOut.Height = static_cast<size_t>(m_impl->extOutput.height);
+				if (m_impl->CuMemcpy2DAsync(&copyOut, m_impl->stream) != CUDA_SUCCESS) {
+					code = -1;
+					failedOperation = L"cuMemcpy2DAsync(output)";
+				}
+			}
+		} else {
+			failedOperation = L"NvCVImage_Transfer(output)";
+			code = m_impl->NvCVImage_Transfer(&m_impl->gpuOutput, &m_impl->d3dOutput, 1.0f, m_impl->stream, nullptr);
+		}
 	}
 
 	NvCV_Status unmapCode = NVCV_SUCCESS;
 	const wchar_t* unmapOperation = nullptr;
-	{
+	if (outputMapped || inputMapped) {
 		D3D11InteropLock interopLock(m_impl->d3dMultithread);
 		if (outputMapped) {
 			unmapCode = m_impl->NvCVImage_UnmapResource(&m_impl->d3dOutput, m_impl->stream);
@@ -1938,12 +2638,29 @@ bool CNvidiaMaxineVSR::Process(
 		failedOperation = unmapOperation ? unmapOperation : L"NvCVImage_UnmapResource";
 	}
 	m_impl->EndGpuTiming(gpuTimingStarted);
-	if (cudaInput) {
-		// Unlike a D3D input, this owned CUDA buffer can be overwritten as soon
-		// as the presenter releases its lease. Complete every read on all paths,
-		// and restore the normal input binding before the borrowed image expires.
+
+	if (code == NVCV_SUCCESS && useExtOut) {
+		CUDA_EXTERNAL_SEMAPHORE_SIGNAL_PARAMS signalParams = {};
+		signalParams.params.fence.value = extFenceValue;
+		if (m_impl->CuSignalExternalSemaphoresAsync(&m_impl->extFences.semCudaToD3d, &signalParams, 1, m_impl->stream) != CUDA_SUCCESS) {
+			code = -1;
+			failedOperation = L"cuSignalExternalSemaphoresAsync(output)";
+		} else {
+			D3D11InteropLock interopLock(m_impl->d3dMultithread);
+			const HRESULT waitHr = context4->Wait(m_impl->extFences.cudaToD3d, extFenceValue);
+			if (FAILED(waitHr)) {
+				code = -1;
+				failedOperation = L"ID3D11DeviceContext4::Wait(output)";
+			}
+		}
+	}
+
+	if (cudaInput && !cudaInputAsyncRetired) {
+		// Synchronous fallback when no async lease keep-alive or CUDA event is available:
+		// complete every read on all paths and restore the normal input binding before exit.
 		const CUresult completed = m_impl->CuStreamSynchronize(m_impl->stream);
 		const NvCV_Status restored = m_impl->NvVFX_SetImage(m_impl->effect, "SrcImage0", &m_impl->gpuInput);
+		m_impl->cudaInputBound = false;
 		if (code == NVCV_SUCCESS && (completed != CUDA_SUCCESS || restored != NVCV_SUCCESS)) {
 			code = restored != NVCV_SUCCESS ? restored : -1;
 			failedOperation = L"CUDA input completion/rebind";
@@ -1981,6 +2698,7 @@ bool CNvidiaMaxineVSR::Process(
 	UNREFERENCED_PARAMETER(waitForD3DInput);
 	UNREFERENCED_PARAMETER(cudaInput);
 	UNREFERENCED_PARAMETER(strengthPercent);
+	UNREFERENCED_PARAMETER(cudaInputKeepAlive);
 	return false;
 #endif
 }
@@ -2001,6 +2719,30 @@ bool CNvidiaMaxineVSR::CanUseCudaInput() const noexcept
 		&& m_impl->CuPointerGetAttribute && m_impl->CuStreamSynchronize
 		&& ((m_impl->sdkVersion >> 24) & 0xff) == 1
 		&& (((m_impl->sdkVersion >> 16) & 0xff) == 2 || ((m_impl->sdkVersion >> 16) & 0xff) == 3);
+#else
+	return false;
+#endif
+}
+
+bool CNvidiaMaxineVSR::CanUseNativeStrength(const unsigned mode) const noexcept
+{
+#ifdef _WIN64
+	return MaxineModeSupportsNativeStrength(mode)
+		&& m_impl->NvVFX_SetF32 != nullptr
+		&& !(m_impl->strengthRejected && m_impl->strengthRejectedMode == mode)
+		&& ((m_impl->sdkVersion >> 24) & 0xff) == 1
+		&& ((m_impl->sdkVersion >> 16) & 0xff) >= 3;
+#else
+	UNREFERENCED_PARAMETER(mode);
+	return false;
+#endif
+}
+
+bool CNvidiaMaxineVSR::IsNativeStrengthActive() const noexcept
+{
+#ifdef _WIN64
+	return m_impl->strengthAvailable
+		&& m_impl->appliedStrengthPercent == m_impl->requestedStrengthPercent;
 #else
 	return false;
 #endif
@@ -2086,13 +2828,29 @@ std::wstring CNvidiaMaxineVSR::GetGraphicsInputWaitDiagnostics() const
 {
 #ifdef _WIN64
 	if (m_impl->cudaInputUsed) {
-		return L"CUDA BGRA handoff, completed";
+		if (m_impl->cudaInputAsyncUsed) {
+			return m_impl->extMemOutputUsed
+				? L"CUDA BGRA handoff, async (ExtMem+Fence)"
+				: L"CUDA BGRA handoff, async";
+		}
+		return m_impl->extMemOutputUsed
+			? L"CUDA BGRA handoff, completed (ExtMem+Fence)"
+			: L"CUDA BGRA handoff, completed";
+	}
+	if (m_impl->extMemInputUsed) {
+		return m_impl->extMemOutputUsed
+			? L"ExtMem + GPU fence (in/out)"
+			: L"ExtMem + GPU fence (in)";
 	}
 	if (!m_impl->graphicsInputWaitUsed) {
-		return L"no graphics wait on this call";
+		return m_impl->extMemOutputUsed
+			? L"no graphics wait (output ExtMem+Fence)"
+			: L"no graphics wait on this call";
 	}
 	const auto timing = m_impl->graphicsInputWaitTiming.GetSummary();
-	return std::format(L"graphics wait {:.2f} avg/{:.2f} p95 ms", timing.averageMs, timing.p95Ms);
+	return m_impl->extMemOutputUsed
+		? std::format(L"graphics wait {:.2f} avg/{:.2f} p95 ms (output ExtMem+Fence)", timing.averageMs, timing.p95Ms)
+		: std::format(L"graphics wait {:.2f} avg/{:.2f} p95 ms", timing.averageMs, timing.p95Ms);
 #else
 	return L"unavailable";
 #endif
