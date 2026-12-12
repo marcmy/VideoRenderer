@@ -6,6 +6,8 @@
 #include "D3D11InteropLock.h"
 #include <dxgi.h>
 #include "EngineCacheFile.h"
+#include "EngineCachePolicy.h"
+#include "EngineBuilder.h"
 #include "EngineProfile.h"
 #include "RuntimeCreation.h"
 #include "RifeWarpPlugin.h"
@@ -120,15 +122,7 @@ uint32_t RoundUp(uint32_t value, uint32_t multiple)
 
 std::vector<uint8_t> ReadFile(const std::filesystem::path& path)
 {
-    std::ifstream file(path, std::ios::binary | std::ios::ate);
-    if (!file) return {};
-    const auto end = file.tellg();
-    if (end <= 0) return {};
-    std::vector<uint8_t> bytes(static_cast<size_t>(end));
-    file.seekg(0, std::ios::beg);
-    file.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-    if (!file) return {};
-    return bytes;
+    return ReadFileBytes(path);
 }
 
 std::string Sha256Hex(const std::vector<uint8_t>& bytes)
@@ -452,6 +446,8 @@ public:
             && (params.flags & MPCVR_RIFE_CREATE_DEFER_INPUT_RELEASE) != 0;
         m_highPrecision = params.size >= sizeof(MpcvrRifeCreateParams)
             && (params.flags & MPCVR_RIFE_CREATE_HIGH_PRECISION) != 0;
+        m_preferFeatureReuse = params.size >= sizeof(MpcvrRifeCreateParams)
+            && (params.flags & MPCVR_RIFE_CREATE_FEATURE_REUSE) != 0;
         m_modelPath = params.modelPath;
         m_cachePath = params.cachePath;
         m_device = params.device;
@@ -516,7 +512,7 @@ public:
             const auto flowReuse = (params.flags & MPCVR_RIFE_CREATE_FLOW_REUSE_RETIME) ? RifeFlowReuse::Retime
                 : (params.flags & MPCVR_RIFE_CREATE_FLOW_REUSE_COARSE) ? RifeFlowReuse::Coarse : RifeFlowReuse::Off;
             if (hash.size() >= 16 && features->Initialize(m_modelPath, m_cachePath, hash,
-                    BuildCacheKey(hash), m_paddedWidth, m_paddedHeight, m_contentHeight, flowReuse)) {
+                    BuildCacheKey(hash), m_paddedWidth, m_paddedHeight, m_contentHeight, flowReuse, TimingCachePath())) {
                 m_wholeEngineBytes = m_engineBytes;
                 m_engineBytes += features->EngineBytes();
                 m_tensorHeight = features->Height();
@@ -1152,17 +1148,29 @@ private:
         // the current padded resolution. Cached A/B throughput testing against
         // the shared dynamic plan shows the fixed profile is consistently
         // faster while avoiding the slower level-5 builder experiment.
+        const bool willUseValidatedFeatureReuse = m_preferFeatureReuse && FeatureReuseEngine::IsValidatedModel(modelHash);
+        const auto tilingLevel = SelectRifeTilingLevel(false, false, m_performanceBoost, willUseValidatedFeatureReuse);
+        const std::string tilingSuffix = RifeTilingCacheSuffix(tilingLevel);
         const auto candidates = GetRifeEngineProfileCandidates(m_paddedWidth, m_paddedHeight, m_performanceBoost);
         const auto planPathFor = [&](const RifeEngineProfile& profile) {
-            const std::string cacheKey = BuildCacheKey(modelHash, profile);
+            const std::string cacheKey = BuildCacheKey(modelHash, profile) + tilingSuffix;
             return m_cachePath / std::filesystem::path(std::wstring(cacheKey.begin(), cacheKey.end()) + L".plan");
         };
         for (const auto& candidate : candidates) {
-            auto plan = ReadFile(planPathFor(candidate));
-            if (!plan.empty() && DeserializeEngine(plan)) {
-                m_engineProfile = candidate;
-                m_engineBytes = plan.size();
-                return ConfigureEngineContract();
+            const auto planPath = planPathFor(candidate);
+            auto plan = ReadFile(planPath);
+            if (!plan.empty()) {
+#if NV_TENSORRT_MAJOR >= 11
+                if (InspectRifeEngineZeroBloat(plan.data(), plan.size()).IsBloated()) {
+                    ReportEngineCacheBloatRebuild(planPath);
+                    continue;
+                }
+#endif
+                if (DeserializeEngine(plan)) {
+                    m_engineProfile = candidate;
+                    m_engineBytes = plan.size();
+                    return ConfigureEngineContract();
+                }
             }
         }
 
@@ -1212,7 +1220,8 @@ private:
 
             // A model's shape constraints can reject an optimization point
             // (RIFE 4.25 Lite pads internally to 128 pixels); try the next one.
-            TrtPtr<nvinfer1::IHostMemory> serialized(builder->buildSerializedNetwork(*network, *config));
+            TrtPtr<nvinfer1::IHostMemory> serialized = BuildSerializedRifeEngine(
+                *builder, *network, *config, TimingCachePath(), tilingLevel);
             if (!serialized) continue;
             const auto planPath = planPathFor(candidate);
             if (!WriteFileAtomically(planPath, serialized->data(), serialized->size())) {
@@ -1385,6 +1394,13 @@ private:
         return BuildCacheKey(modelHash, m_engineProfile);
     }
 
+    std::filesystem::path TimingCachePath() const
+    {
+        const auto name = RifeTimingCacheFileName(
+            NV_TENSORRT_MAJOR, NV_TENSORRT_MINOR, m_computeMajor, m_computeMinor, Sanitize(m_gpuName));
+        return m_cachePath / std::filesystem::path(std::wstring(name.begin(), name.end()));
+    }
+
     ID3D11Device* m_device = nullptr;
     ID3D11Multithread* m_d3dMultithread = nullptr;
     int m_cudaDevice = -1;
@@ -1396,6 +1412,7 @@ private:
     uint32_t m_tensorHeight = 0;
     uint32_t m_contextCount = 0;
     bool m_performanceBoost = false;
+    bool m_preferFeatureReuse = false;
     RifeEngineProfile m_engineProfile{};
     bool m_inputIsFp16 = false;
     bool m_outputIsFp16 = false;

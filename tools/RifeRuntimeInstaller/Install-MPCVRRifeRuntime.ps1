@@ -322,6 +322,12 @@ try {
             }
             Copy-Item -LiteralPath $plan.FullName -Destination $stagedCache -Force
         }
+        foreach ($timingCache in Get-ChildItem -LiteralPath $existingCache -Filter 'rife_timing_cache_*.bin' -File -ErrorAction SilentlyContinue) {
+            if ($timingCache.Name -match '^rife_timing_cache_trt(\d+_\d+)_cc\d+_.+\.bin$' -and $Matches[1] -ne $currentTensorRtKey) {
+                continue
+            }
+            Copy-Item -LiteralPath $timingCache.FullName -Destination $stagedCache -Force
+        }
     }
 
     if (Test-Path -LiteralPath $backupRoot) {

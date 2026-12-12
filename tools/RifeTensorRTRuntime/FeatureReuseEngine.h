@@ -187,7 +187,8 @@ public:
 
     bool Initialize(const std::filesystem::path& model, const std::filesystem::path& cache,
         const std::string& modelHash, const std::string& cacheKey, uint32_t width, uint32_t height, uint32_t contentHeight,
-        RifeFlowReuse flowReuse) {
+        RifeFlowReuse flowReuse, const std::filesystem::path& timingCachePath = {}) {
+        m_timingCachePath = timingCachePath;
         if (!IsValidatedModel(modelHash)) return false;
         // 4.25 Lite uses the fused warp on every compute capability the runtime accepts.
         // Keep the native feature engine as a fallback, with its original cache identity.
@@ -319,7 +320,11 @@ private:
             + std::wstring(modelHash.begin(), modelHash.begin() + 16));
         const auto featurePath = std::filesystem::path(prefix.wstring() + L".features.onnx");
         const auto synthesisPath = std::filesystem::path(prefix.wstring() + L".synthesis.onnx");
-        if (!std::filesystem::is_regular_file(featurePath) || !std::filesystem::is_regular_file(synthesisPath)) return false;
+        std::error_code fileError;
+        if (!std::filesystem::is_regular_file(std::filesystem::path(ExtendedWindowsPath(featurePath)), fileError)
+                || fileError
+                || !std::filesystem::is_regular_file(std::filesystem::path(ExtendedWindowsPath(synthesisPath)), fileError)
+                || fileError) return false;
         m_runtime.reset(nvinfer1::createInferRuntime(g_logger));
         if (!m_runtime) return false;
         // v2: the synthesis stage receives the image view as its own input.
@@ -455,11 +460,19 @@ private:
         if (model.empty()) return false;
         const auto hash = Sha256Hex(model);
         if (hash.empty()) return false;
-        const auto planPath = cache / (key + '_' + hash.substr(0, 16) + ".plan");
+        const auto tilingLevel = SelectRifeTilingLevel(fuseWarp, true, true, true);
+        const auto planPath = cache / (key + '_' + hash.substr(0, 16) + RifeTilingCacheSuffix(tilingLevel) + ".plan");
         const auto plan = ReadFile(planPath);
         if (!plan.empty()) {
-            engine.reset(m_runtime->deserializeCudaEngine(plan.data(), plan.size()));
-            if (engine) { m_engineBytes += plan.size(); return true; }
+#if NV_TENSORRT_MAJOR >= 11
+            if (InspectRifeEngineZeroBloat(plan.data(), plan.size()).IsBloated()) {
+                ReportEngineCacheBloatRebuild(planPath);
+            } else
+#endif
+            {
+                engine.reset(m_runtime->deserializeCudaEngine(plan.data(), plan.size()));
+                if (engine) { m_engineBytes += plan.size(); return true; }
+            }
         }
         TrtPtr<nvinfer1::IBuilder> builder(nvinfer1::createInferBuilder(g_logger));
         if (!builder) return false;
@@ -498,7 +511,8 @@ private:
         if (network->getNbOutputs() == 1) network->getOutput(0)->setAllowedFormats(1u << static_cast<uint32_t>(nvinfer1::TensorFormat::kLINEAR));
         if (config->addOptimizationProfile(profile) < 0) return false;
         config->setMemoryPoolLimit(nvinfer1::MemoryPoolType::kWORKSPACE, size_t{2} << 30);
-        TrtPtr<nvinfer1::IHostMemory> serialized(builder->buildSerializedNetwork(*network, *config));
+        TrtPtr<nvinfer1::IHostMemory> serialized = BuildSerializedRifeEngine(
+            *builder, *network, *config, m_timingCachePath, tilingLevel);
         if (!serialized) return false;
         engine.reset(m_runtime->deserializeCudaEngine(serialized->data(), serialized->size()));
         if (!engine) return false;
@@ -513,6 +527,7 @@ private:
     size_t m_featureBytes = 0;
     bool m_fused = false;
     RifeFlowReuse m_flowReuse = RifeFlowReuse::Off;
+    std::filesystem::path m_timingCachePath;
     std::string m_imageName, m_featureName;
     nvinfer1::Dims m_featureShape{};
     TrtPtr<nvinfer1::IRuntime> m_runtime;

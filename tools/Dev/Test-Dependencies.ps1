@@ -423,11 +423,15 @@ if ($env:MPCVR_TEST_FAIL_PREFLIGHT) { throw 'fixture preflight failure' }
     Check ((Invoke-FixtureInstall $nextBundle) -ne 0 -and [IO.File]::ReadAllText($installedDll) -eq 'build one') 'A corrupted library package changed the installation'
     Copy-Item $librariesZip (Join-Path $nextBundle 'MPCVR-RIFE-Libraries.zip') -Force
     [IO.File]::WriteAllText((Join-Path $installRoot 'cache/fixture.plan'),'user engine cache')
+    [IO.File]::WriteAllText((Join-Path $installRoot 'cache/rife_timing_cache_trt11_5_cc75_fixture.bin'),'compatible timing cache')
+    [IO.File]::WriteAllText((Join-Path $installRoot 'cache/rife_timing_cache_trt11_4_cc75_fixture.bin'),'stale timing cache')
     $env:MPCVR_TEST_FAIL_PREFLIGHT='1'
     try { $failed=Invoke-FixtureInstall $nextBundle } finally { Remove-Item Env:MPCVR_TEST_FAIL_PREFLIGHT }
     Check ($failed -ne 0 -and [IO.File]::ReadAllText($installedDll) -eq 'build one') 'A failed post-swap check did not roll back the previous runtime'
+    Check ((Test-Path -LiteralPath (Join-Path $installRoot 'cache/rife_timing_cache_trt11_5_cc75_fixture.bin')) -and (Test-Path -LiteralPath (Join-Path $installRoot 'cache/rife_timing_cache_trt11_4_cc75_fixture.bin'))) 'Rollback did not restore existing timing cache files'
     Check ((Invoke-FixtureInstall $nextBundle) -eq 0 -and [IO.File]::ReadAllText($installedDll) -eq 'build two') 'A new runtime build did not replace the installed DLL'
     Check ([IO.File]::ReadAllText((Join-Path $installRoot 'cache/fixture.plan')) -eq 'user engine cache') 'Runtime upgrade lost compatible engine plans'
+    Check ([IO.File]::ReadAllText((Join-Path $installRoot 'cache/rife_timing_cache_trt11_5_cc75_fixture.bin')) -eq 'compatible timing cache' -and -not (Test-Path -LiteralPath (Join-Path $installRoot 'cache/rife_timing_cache_trt11_4_cc75_fixture.bin'))) 'Runtime upgrade did not preserve matching timing cache and prune stale timing cache'
     # Reuse is recorded against the pinned packages and refuses corrupted or changed ones.
     $sm75Sha=(Get-FileHash $sm75Zip -Algorithm SHA256).Hash.ToLowerInvariant()
     $asset=$splitLock.components.PSObject.Properties['rife-runtime'].Value.manifest.files.PSObject.Properties['MPCVR-RIFE-sm75.zip'].Value
