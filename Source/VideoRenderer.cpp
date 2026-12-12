@@ -1140,13 +1140,25 @@ HRESULT CMpcVideoRenderer::ReceiveLegacy(IMediaSample* pSample)
 			m_bInReceive = TRUE;
 		}
 		m_bInReceive = FALSE;
-
-		CAutoLock cRendererLock(&m_RendererLock);
-		// Revalidate the sample, then preserve readiness before paused drawing.
-		// Maxine model loading no longer needs a graph-readiness barrier.
-		if (m_State == State_Paused && !m_bFlushing && m_pMediaSample) {
-			Ready();
-			DoRenderSample(m_pMediaSample);
+		{
+			CAutoLock cRendererLock(&m_RendererLock);
+			// Revalidate the sample, then preserve readiness before paused drawing.
+			// Maxine model loading no longer needs a graph-readiness barrier.
+			if (m_State == State_Paused && !m_bFlushing && m_pMediaSample) {
+				Ready();
+				DoRenderSample(m_pMediaSample);
+			}
+		}
+		// Revalidate under the graph lock order and restore m_bInReceive = TRUE
+		// before WaitForRenderTime(), preventing a BeginFlush + EndFlush race
+		// from stranding ReceiveLegacy() forever.
+		{
+			CAutoLock cVideoLock(&m_InterfaceLock);
+			CAutoLock cRendererLock(&m_RendererLock);
+			if (m_State == State_Stopped || m_bFlushing || m_pMediaSample != pSample) {
+				return NOERROR;
+			}
+			m_bInReceive = TRUE;
 		}
 	}
 
@@ -1168,20 +1180,25 @@ HRESULT CMpcVideoRenderer::ReceiveLegacy(IMediaSample* pSample)
 		m_bInReceive = FALSE;
 		{
 			CAutoLock cVideoLock(&m_InterfaceLock);
-			if (m_State != State_Running || m_bFlushing) {
-				return NOERROR;
+			{
+				CAutoLock cRendererLock(&m_RendererLock);
+				if (m_State == State_Stopped || m_bFlushing || m_pMediaSample != pSample) {
+					return NOERROR;
+				}
+				m_bInReceive = TRUE;
 			}
 
-			m_bInReceive = TRUE;
-			interpolationGeneration = m_FrameInterpolationPresenterGeneration.load(std::memory_order_acquire);
-			frameInterpolationPrepared = m_VideoProcessor->PrepareFrameInterpolation(
-				m_pMediaSample, currentFrameTime, requestedMidpoint, sourceSurface);
-			if (frameInterpolationPrepared) {
-				// Preserve and queue the source while the interface lock prevents a
-				// flush from splitting preparation from its presentation metadata.
-				CancelNotification();
-				sourceQueued = QueueFrameInterpolationSource(
-					sourceSurface, currentFrameTime, false, interpolationGeneration);
+			if (m_State == State_Running) {
+				interpolationGeneration = m_FrameInterpolationPresenterGeneration.load(std::memory_order_acquire);
+				frameInterpolationPrepared = m_VideoProcessor->PrepareFrameInterpolation(
+					m_pMediaSample, currentFrameTime, requestedMidpoint, sourceSurface);
+				if (frameInterpolationPrepared) {
+					// Preserve and queue the source while the interface lock prevents a
+					// flush from splitting preparation from its presentation metadata.
+					CancelNotification();
+					sourceQueued = QueueFrameInterpolationSource(
+						sourceSurface, currentFrameTime, false, interpolationGeneration);
+				}
 			}
 		}
 	}

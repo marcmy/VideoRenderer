@@ -47,7 +47,8 @@ public:
         uint32_t contextCount,
         bool performanceBoost,
         const std::wstring& modelPath,
-        const std::wstring& cachePath, bool highPrecision = false, bool featureReuse = false, uint32_t flowReuseFlags = 0);
+        const std::wstring& cachePath, bool highPrecision = false, bool featureReuse = false, uint32_t flowReuseFlags = 0,
+        const std::atomic_bool* cancel = nullptr);
 
     bool Interpolate(
         uint32_t contextIndex,
@@ -84,7 +85,8 @@ private:
         bool performanceBoost,
         const std::wstring& modelPath,
         const std::wstring& cachePath,
-        bool* abiCompatibleRuntime = nullptr, bool highPrecision = false, bool featureReuse = false, uint32_t flowReuseFlags = 0);
+        bool* abiCompatibleRuntime = nullptr, bool highPrecision = false, bool featureReuse = false, uint32_t flowReuseFlags = 0,
+        const std::atomic_bool* cancel = nullptr);
 
     HMODULE m_module = nullptr;
     FrameGenerator m_generateFrame;

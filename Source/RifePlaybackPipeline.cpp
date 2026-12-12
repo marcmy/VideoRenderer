@@ -215,6 +215,7 @@ struct RuntimeBuildState {
     std::wstring status = L"Not started";
     std::atomic_bool done = false;
     std::atomic_bool success = false;
+    std::atomic_bool cancelled = false;
     std::atomic_uint64_t retryAfterTick = 0;
 };
 
@@ -396,6 +397,14 @@ struct CRifePlaybackPipeline::Impl
         cv.notify_all();
         if (worker.joinable()) {
             worker.join();
+        }
+        if (runtimeBuild) {
+            runtimeBuild->cancelled.store(true, std::memory_order_release);
+        }
+        for (auto& entry : runtimeCache) {
+            if (entry.second) {
+                entry.second->cancelled.store(true, std::memory_order_release);
+            }
         }
         DrainAllRetainedInputs();
         for (auto& state : inferenceWorkers) {
@@ -1411,6 +1420,15 @@ struct CRifePlaybackPipeline::Impl
         // A build can outlast this pipeline and the renderer instance (switching
         // files), so the thread keeps the renderer DLL loaded until it exits.
         const bool started = StartModulePinnedThread([state, device, width, height, gpuIndex, key, model, cache]() {
+            if (state->cancelled.load(std::memory_order_acquire)) {
+                device->Release();
+                {
+                    std::lock_guard lock(state->mutex);
+                    state->status = L"RIFE runtime initialization cancelled";
+                }
+                state->done.store(true, std::memory_order_release);
+                return;
+            }
             auto runtime = std::make_shared<CRifeFrameInterpolation>();
             bool ok;
             if (key.model == RIFE_MODEL_MAXINE) {
@@ -1429,7 +1447,8 @@ struct CRifePlaybackPipeline::Impl
                     static_cast<uint32_t>(key.contexts), key.performanceBoost,
                     model.wstring(), cache.wstring(), key.format == DXGI_FORMAT_R16G16B16A16_FLOAT, key.featureReuse,
                     key.flowReuse == RIFE_FLOW_REUSE_Coarse ? MPCVR_RIFE_CREATE_FLOW_REUSE_COARSE
-                        : key.flowReuse == RIFE_FLOW_REUSE_Retime ? MPCVR_RIFE_CREATE_FLOW_REUSE_RETIME : 0u);
+                        : key.flowReuse == RIFE_FLOW_REUSE_Retime ? MPCVR_RIFE_CREATE_FLOW_REUSE_RETIME : 0u,
+                    &state->cancelled);
             }
             device->Release();
 

@@ -5,6 +5,7 @@
  */
 
 #include "RifeFrameInterpolation.h"
+#include "CudaLifecycleLock.h"
 #include "ModulePinnedThread.h"
 
 #include <Windows.h>
@@ -21,13 +22,6 @@
 namespace {
 
 constexpr wchar_t RuntimeDllName[] = L"MPCVRRifeRuntime64.dll";
-
-// One per process: every renderer instance shares the runtime DLL and CUDA.
-std::mutex& RifeRuntimeLifecycleMutex()
-{
-    static std::mutex mutex;
-    return mutex;
-}
 
 std::filesystem::path ReadEnvironmentPath(const wchar_t* name)
 {
@@ -207,15 +201,21 @@ bool CRifeFrameInterpolation::Initialize(
     const uint32_t contextCount,
     const bool performanceBoost,
     const std::wstring& modelPath,
-    const std::wstring& cachePath, const bool highPrecision, const bool featureReuse, const uint32_t flowReuseFlags)
+    const std::wstring& cachePath, const bool highPrecision, const bool featureReuse, const uint32_t flowReuseFlags,
+    const std::atomic_bool* cancel)
 {
     if (m_liveCudaLeases.load(std::memory_order_acquire)) return false;
     Reset();
 
 #ifndef _WIN64
+    UNREFERENCED_PARAMETER(cancel);
     m_status = L"RIFE TensorRT runtime requires a 64-bit renderer";
     return false;
 #else
+    if (cancel && cancel->load(std::memory_order_acquire)) {
+        m_status = L"RIFE runtime initialization cancelled";
+        return false;
+    }
     if (!width || !height || !contentWidth || !contentHeight || !contextCount || modelPath.empty()) {
         m_status = L"Invalid RIFE runtime initialization parameters";
         return false;
@@ -224,11 +224,18 @@ bool CRifeFrameInterpolation::Initialize(
     const auto directories = CandidateDirectories(overrideDirectory);
     std::wstring actionableStatus;
     for (const auto& directory : directories) {
+        if (cancel && cancel->load(std::memory_order_acquire)) {
+            m_status = L"RIFE runtime initialization cancelled";
+            return false;
+        }
         bool abiCompatibleRuntime = false;
         if (LoadAndCreate(
                 AbsoluteModulePath(directory).wstring(), device, width, height, contentWidth, contentHeight, gpuIndex,
-                contextCount, performanceBoost, modelPath, cachePath, &abiCompatibleRuntime, highPrecision, featureReuse, flowReuseFlags)) {
+                contextCount, performanceBoost, modelPath, cachePath, &abiCompatibleRuntime, highPrecision, featureReuse, flowReuseFlags, cancel)) {
             return true;
+        }
+        if (cancel && cancel->load(std::memory_order_acquire)) {
+            return false;
         }
         if (abiCompatibleRuntime) {
             actionableStatus = m_status;
@@ -257,7 +264,8 @@ bool CRifeFrameInterpolation::LoadAndCreate(
     const bool performanceBoost,
     const std::wstring& modelPath,
     const std::wstring& cachePath,
-    bool* abiCompatibleRuntime, const bool highPrecision, const bool featureReuse, const uint32_t flowReuseFlags)
+    bool* abiCompatibleRuntime, const bool highPrecision, const bool featureReuse, const uint32_t flowReuseFlags,
+    const std::atomic_bool* cancel)
 {
     if (abiCompatibleRuntime) {
         *abiCompatibleRuntime = false;
@@ -326,14 +334,23 @@ bool CRifeFrameInterpolation::LoadAndCreate(
 
     void* handle = nullptr;
     int result = MPCVR_RIFE_CUDA_FAILURE;
+    bool cancelled = false;
     {
-        // Runtime creation records CUDA graphs. Older runtimes record them in
-        // global capture mode, where a GPU free or module unload on any other
-        // thread fails with cudaError 900 and TensorRT then aborts the player
-        // (0xC0000409). Switching files tears one renderer's runtime down while
-        // the next file's starts, so creation and destruction never overlap.
-        std::lock_guard lock(RifeRuntimeLifecycleMutex());
-        result = exports.create(&params, &handle);
+        // Runtime creation records CUDA graphs. Overlapping it with another
+        // runtime's destroy or Maxine's NvVFX_Load (which calls
+        // cuCtxSynchronize on the shared primary context) fails with
+        // cudaError 900/901 and can make nvngx_vsr.dll call ExitProcess(1).
+        std::lock_guard lock(SharedCudaLifecycleMutex());
+        if (cancel && cancel->load(std::memory_order_acquire)) {
+            cancelled = true;
+        } else {
+            result = exports.create(&params, &handle);
+        }
+    }
+    if (cancelled) {
+        m_status = L"RIFE runtime initialization cancelled";
+        FreeLibrary(module);
+        return false;
     }
     if (result != MPCVR_RIFE_OK || !handle) {
         switch (result) {
@@ -458,7 +475,7 @@ void CRifeFrameInterpolation::Reset() noexcept
     if (m_liveCudaLeases.load(std::memory_order_acquire)) return;
     m_generateFrame = {};
     if (m_handle && m_destroy) {
-        std::lock_guard lock(RifeRuntimeLifecycleMutex());
+        std::lock_guard lock(SharedCudaLifecycleMutex());
         m_destroy(m_handle);
     }
     m_handle = nullptr;

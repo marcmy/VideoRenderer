@@ -13,6 +13,7 @@
 #include "RollingTimingWindow.h"
 #include "MaxineCompletionEvent.h"
 #include "MaxineRunFailure.h"
+#include "CudaLifecycleLock.h"
 #include "ModulePinnedThread.h"
 
 #include <d3d11_4.h>
@@ -318,6 +319,7 @@ struct CNvidiaMaxineVSR::Impl
 	// images remain owned here until the worker has completed and been joined.
 	std::thread modelLoadThread;
 	std::atomic<bool> modelLoadDone{false};
+	std::atomic<bool> cancelModelLoad{false};
 	NvCV_Status modelLoadResult = NVCV_SUCCESS;
 	bool modelReady = false;
 	CUstream stream = nullptr;
@@ -1011,13 +1013,16 @@ struct CNvidiaMaxineVSR::Impl
 	void ResetEffect()
 	{
 		// Never destroy an effect, its images, context or DLLs while Load uses it.
+		cancelModelLoad.store(true, std::memory_order_release);
 		if (modelLoadThread.joinable()) modelLoadThread.join();
+		cancelModelLoad.store(false, std::memory_order_relaxed);
 		modelLoadDone.store(false, std::memory_order_relaxed);
 		modelReady = false;
 		runFailure.Clear();
-		{
+		if (effect && NvVFX_DestroyEffect) {
+			std::lock_guard cudaLifecycleLock(SharedCudaLifecycleMutex());
 			PrimaryCudaContextScope cudaContext(*this);
-			if (cudaContext.IsValid() && effect && NvVFX_DestroyEffect) {
+			if (cudaContext.IsValid()) {
 				NvVFX_DestroyEffect(effect);
 			}
 		}
@@ -1456,15 +1461,25 @@ struct CNvidiaMaxineVSR::Impl
 			// Load uses only the bound CUDA images. Do not retain registrations
 			// of presentation textures while other effects/normal resizing use them.
 			ReleaseD3DImages();
+			cancelModelLoad.store(false, std::memory_order_relaxed);
 			modelLoadDone.store(false, std::memory_order_relaxed);
 			modelReady = false;
 			try {
 				modelLoadThread = std::thread([this] {
 					try {
-						// CUDA current contexts are thread-local. Activate the same
-						// retained primary context used by subsequent effect runs.
-						PrimaryCudaContextScope cudaContext(*this);
-						modelLoadResult = cudaContext.IsValid() ? NvVFX_Load(effect) : -1;
+						// Serialize against RIFE runtime creation/destruction:
+						// NvVFX_Load calls cuCtxSynchronize() on the shared primary
+						// context, which fails with cudaError 900 and calls
+						// ExitProcess(1) if RIFE is recording a CUDA graph.
+						std::lock_guard cudaLifecycleLock(SharedCudaLifecycleMutex());
+						if (cancelModelLoad.load(std::memory_order_acquire)) {
+							modelLoadResult = -1;
+						} else {
+							// CUDA current contexts are thread-local. Activate the same
+							// retained primary context used by subsequent effect runs.
+							PrimaryCudaContextScope cudaContext(*this);
+							modelLoadResult = cudaContext.IsValid() ? NvVFX_Load(effect) : -1;
+						}
 					} catch (...) {
 						modelLoadResult = -1;
 					}
@@ -1482,7 +1497,10 @@ struct CNvidiaMaxineVSR::Impl
 
 		// Legacy SDK-owned streams have no retained context to activate on a
 		// worker. Preserve their original synchronous initialization behavior.
-		code = NvVFX_Load(effect);
+		{
+			std::lock_guard cudaLifecycleLock(SharedCudaLifecycleMutex());
+			code = NvVFX_Load(effect);
+		}
 		if (code != NVCV_SUCCESS) {
 			SetError(L"NvVFX_Load", code);
 			ResetEffect();
@@ -1558,11 +1576,23 @@ CNvidiaMaxineVSR::CNvidiaMaxineVSR()
 CNvidiaMaxineVSR::~CNvidiaMaxineVSR()
 {
 #ifdef _WIN64
-	// Closing a file must not wait for its background model load, which can
-	// take seconds: the next file would only open once it finished. Hand the
-	// effect to a thread that finishes the load and then cleans up; it keeps
-	// this DLL, the D3D device references and the CUDA context alive until then.
-	if (m_impl->modelLoadThread.joinable() && !m_impl->modelLoadDone.load(std::memory_order_acquire)) {
+	// Closing a file must not wait for its background model load or a
+	// contended CUDA lifecycle lock held by another file's RIFE engine
+	// creation/destruction: the next file would only open once it finished.
+	// Signal cancellation, release any D3D11 interop registrations while the
+	// owning device is still alive, and hand off cleanup when needed.
+	m_impl->cancelModelLoad.store(true, std::memory_order_release);
+	const bool loadInFlight = m_impl->modelLoadThread.joinable()
+		&& !m_impl->modelLoadDone.load(std::memory_order_acquire);
+	bool detachCleanup = loadInFlight;
+	if (!detachCleanup && m_impl->effect && m_impl->NvVFX_DestroyEffect) {
+		m_impl->ReleaseD3DImages();
+		std::unique_lock cudaLifecycleProbe(SharedCudaLifecycleMutex(), std::try_to_lock);
+		if (!cudaLifecycleProbe.owns_lock()) {
+			detachCleanup = true;
+		}
+	}
+	if (detachCleanup) {
 		Impl* impl = m_impl.release();
 		if (StartModulePinnedThread([impl]() {
 				impl->UnloadRuntime();
@@ -1661,7 +1691,10 @@ bool CNvidiaMaxineVSR::GenerateFrame(ID3D11Texture2D* first, ID3D11Texture2D* se
 		for (const auto& [operation, result] : setup) {
 			if (result != NVCV_SUCCESS) return fail(operation, result);
 		}
-		code = vfg.NvVFX_Load(vfg.effect);
+		{
+			std::lock_guard cudaLifecycleLock(SharedCudaLifecycleMutex());
+			code = vfg.NvVFX_Load(vfg.effect);
+		}
 		if (code != NVCV_SUCCESS) return fail(L"NvVFX_Load(VideoFrameGeneration)", code);
 	}
 

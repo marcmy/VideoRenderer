@@ -71,20 +71,42 @@ build = function_body(rife_pipeline, "void EnsureRuntimeBuild(")
 assert "StartModulePinnedThread([state, device" in build and "std::thread(" not in build
 init = function_body(rife_loader, "bool CRifeFrameInterpolation::LoadAndCreate(")
 assert init.index("PinLoadedModule(module)") < init.index("exports.create(&params, &handle)")
-# Runtime creation (CUDA graph capture) and destruction never overlap across
-# renderer instances.
-create = init[init.index("RifeRuntimeLifecycleMutex()") - 60:init.index("exports.create(&params, &handle)")]
-assert "std::lock_guard lock(RifeRuntimeLifecycleMutex());" in create
+# Runtime creation (CUDA graph capture), destruction, and Maxine model
+# load/destroy share one process-wide CUDA lifecycle lock so they never
+# overlap across renderer instances.
+cuda_lock_header = (repo / "Source" / "CudaLifecycleLock.h").read_text(encoding="utf-8")
+assert "inline std::mutex& SharedCudaLifecycleMutex()" in cuda_lock_header
+create = init[init.index("SharedCudaLifecycleMutex()") - 60:init.index("exports.create(&params, &handle)")]
+assert "std::lock_guard lock(SharedCudaLifecycleMutex());" in create
+assert "cancel && cancel->load(std::memory_order_acquire)" in create
 reset = function_body(rife_loader, "void CRifeFrameInterpolation::Reset()")
-assert reset.index("std::lock_guard lock(RifeRuntimeLifecycleMutex());") < reset.index("m_destroy(m_handle)")
+assert reset.index("std::lock_guard lock(SharedCudaLifecycleMutex());") < reset.index("m_destroy(m_handle)")
 
-# Maxine: runtime DLLs stay loaded across files, and closing a file never
-# waits for that file's background model load.
+pipeline_dtor = function_body(rife_pipeline, "~Impl()")
+assert "runtimeBuild->cancelled.store(true" in pipeline_dtor
+assert "entry.second->cancelled.store(true" in pipeline_dtor
+assert "&state->cancelled" in build
+
+# Maxine: runtime DLLs stay loaded across files, model loads/destroys serialize
+# against RIFE via SharedCudaLifecycleMutex(), and closing a file never waits
+# for a background load or contended CUDA lifecycle lock.
 load = function_body(maxine, "bool LoadRuntime(")
 assert load.index("PinLoadedModule(") < load.index("break;")
+ensure_effect = function_body(maxine, "bool EnsureEffect(")
+assert ensure_effect.index("SharedCudaLifecycleMutex()") < ensure_effect.index("NvVFX_Load(effect)")
+assert "cancelModelLoad.load(std::memory_order_acquire)" in ensure_effect
+assert ensure_effect.count("SharedCudaLifecycleMutex()") >= 2
+generate_frame = function_body(maxine, "bool CNvidiaMaxineVSR::GenerateFrame(")
+assert generate_frame.index("SharedCudaLifecycleMutex()") < generate_frame.index("vfg.NvVFX_Load(vfg.effect)")
+reset_effect = function_body(maxine, "void ResetEffect()")
+assert reset_effect.index("cancelModelLoad.store(true") < reset_effect.index("modelLoadThread.join()")
+assert reset_effect.index("SharedCudaLifecycleMutex()") < reset_effect.index("NvVFX_DestroyEffect(effect)")
 destructor = function_body(maxine, "CNvidiaMaxineVSR::~CNvidiaMaxineVSR()")
+assert "cancelModelLoad.store(true" in destructor
 assert "StartModulePinnedThread(" in destructor and "m_impl.release()" in destructor
 assert destructor.index("modelLoadDone") < destructor.index("StartModulePinnedThread(")
+assert destructor.index("ReleaseD3DImages()") < destructor.index("std::try_to_lock")
+assert "SharedCudaLifecycleMutex(), std::try_to_lock" in destructor
 
 # Fast-motion hold: decided from SVPflow1 motion before inference, and always a
 # repeat of the earlier source frame, never a scene blend.
@@ -237,14 +259,22 @@ for transition in ("NewSegment", "BeginFlush"):
 receive = function_body(renderer, "CMpcVideoRenderer::Receive(")
 legacy_receive = function_body(legacy_renderer, "CMpcVideoRenderer::ReceiveLegacy(")
 for name, body in (("RIFE", receive), ("ordinary", legacy_receive)):
-    paused_draw = body.index("DoRenderSample(m_pMediaSample)")
-    paused_ready = body.index("Ready();")
+    paused_block = function_body(body, "if (m_State == State_Paused)")
+    paused_draw = paused_block.index("DoRenderSample(m_pMediaSample)")
+    paused_ready = paused_block.index("Ready();")
     assert paused_ready < paused_draw, (
         f"{name} paused readiness must not wait for drawing or enhancement initialization"
     )
-    assert "m_State == State_Paused && !m_bFlushing && m_pMediaSample" in body[:paused_ready], (
+    assert "m_State == State_Paused && !m_bFlushing && m_pMediaSample" in paused_block[:paused_ready], (
         f"{name} preroll must not draw or signal readiness for a sample invalidated by Run/Stop/flush"
     )
+    post_draw = paused_block[paused_draw:]
+    revalidate_pos = post_draw.index("m_State == State_Stopped || m_bFlushing || m_pMediaSample != pSample")
+    restore_pos = post_draw.index("m_bInReceive = TRUE;", revalidate_pos)
+    assert restore_pos > revalidate_pos, (
+        f"{name} paused preroll must revalidate sample ownership and restore m_bInReceive before WaitForRenderTime"
+    )
+    assert body.index("if (m_State == State_Paused)") < body.index("hr = WaitForRenderTime();")
 assert "DoRenderSample(m_pMediaSample)" in receive and "m_RifePipeline->Suspend()" in receive, (
     "paused seek preroll/source fallback must preserve the learned cap when invalidating RIFE work"
 )

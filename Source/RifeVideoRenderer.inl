@@ -664,10 +664,25 @@ HRESULT CMpcVideoRenderer::Receive(IMediaSample* pSample)
 			m_bInReceive = TRUE;
 		}
 		m_bInReceive = FALSE;
-		CAutoLock cRendererLock(&m_RendererLock);
-		if (m_State == State_Paused && !m_bFlushing && m_pMediaSample) {
-			Ready();
-			DoRenderSample(m_pMediaSample);
+		{
+			CAutoLock cRendererLock(&m_RendererLock);
+			if (m_State == State_Paused && !m_bFlushing && m_pMediaSample) {
+				Ready();
+				DoRenderSample(m_pMediaSample);
+			}
+		}
+		// BeginFlush/Stop/Run can run while m_bInReceive is FALSE around the
+		// paused draw above. Revalidate under the graph lock order and restore
+		// m_bInReceive = TRUE before WaitForRenderTime(), or a concurrent
+		// BeginFlush + EndFlush can clear m_pMediaSample and reset m_ThreadSignal
+		// so WaitForRenderTime() blocks forever.
+		{
+			CAutoLock cVideoLock(&m_InterfaceLock);
+			CAutoLock cRendererLock(&m_RendererLock);
+			if (m_State == State_Stopped || m_bFlushing || m_pMediaSample != pSample) {
+				return NOERROR;
+			}
+			m_bInReceive = TRUE;
 		}
 	}
 
@@ -684,30 +699,34 @@ HRESULT CMpcVideoRenderer::Receive(IMediaSample* pSample)
 		m_bInReceive = FALSE;
 		{
 			CAutoLock cVideoLock(&m_InterfaceLock);
-			if (m_State != State_Running || m_bFlushing) {
+			CAutoLock cRendererLock(&m_RendererLock);
+			if (m_State == State_Stopped || m_bFlushing || m_pMediaSample != pSample) {
 				return NOERROR;
 			}
 			m_bInReceive = TRUE;
 
-			CAutoLock cRendererLock(&m_RendererLock);
-			// A step requested while waiting for the locks also needs the
-			// synchronous renderer.
-			if (!m_Stepping) {
-				if (!m_RifePipeline) {
-					m_RifePipeline = std::make_unique<CRifePlaybackPipeline>(this);
-				}
+			// A Pause transition while waiting for the locks must keep
+			// m_pMediaSample alive for WaitForRenderTime() rather than leaking
+			// it via an early return. A step requested while waiting also needs
+			// the synchronous renderer.
+			if (m_State == State_Running) {
+				if (!m_Stepping) {
+					if (!m_RifePipeline) {
+						m_RifePipeline = std::make_unique<CRifePlaybackPipeline>(this);
+					}
 
-				auto* dx11 = static_cast<CDX11VideoProcessor*>(m_VideoProcessor.get());
-				const uint64_t generation = m_FrameInterpolationPresenterGeneration.load(std::memory_order_acquire);
-				const FrameRate displayRate = ResolveDisplayRate(m_DisplayConfig);
-				rifeFrameDuration = m_FrameStats.GetAverageFrameDuration();
-				rifeSubmitted = m_RifePipeline->SubmitSample(
-					dx11,
-					m_pMediaSample,
-					m_Sets,
-					generation,
-					displayRate,
-					rifeFrameDuration);
+					auto* dx11 = static_cast<CDX11VideoProcessor*>(m_VideoProcessor.get());
+					const uint64_t generation = m_FrameInterpolationPresenterGeneration.load(std::memory_order_acquire);
+					const FrameRate displayRate = ResolveDisplayRate(m_DisplayConfig);
+					rifeFrameDuration = m_FrameStats.GetAverageFrameDuration();
+					rifeSubmitted = m_RifePipeline->SubmitSample(
+						dx11,
+						m_pMediaSample,
+						m_Sets,
+						generation,
+						displayRate,
+						rifeFrameDuration);
+				}
 			}
 		}
 	}
