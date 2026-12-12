@@ -3,9 +3,9 @@
   "repository": "marcmy/VideoRenderer-Dependencies",
   "components": {
     "rife-runtime": {
-      "releaseTag": "mpcvr-deps-rife-runtime-d3c440729f235541",
-      "manifestSha256": "ebcf6c758ad73378c67e3b68a10e4b70eef9f6dfa8da216f25ea41903e640cc2",
-      "manifestUrl": "https://github.com/marcmy/VideoRenderer-Dependencies/releases/download/mpcvr-deps-rife-runtime-d3c440729f235541/rife-runtime.json",
+      "releaseTag": "mpcvr-deps-rife-runtime-f04fa41d9e4cbc66",
+      "manifestSha256": "1fde0744e363520a8762800f80635b9d799d723a8376fb99909801e1d70274f2",
+      "manifestUrl": "https://github.com/marcmy/VideoRenderer-Dependencies/releases/download/mpcvr-deps-rife-runtime-f04fa41d9e4cbc66/rife-runtime.json",
       "manifest": {
         "component": "rife-runtime",
         "recipeVersion": 1,
@@ -38,24 +38,26 @@
           "Source/RifeRuntimeApi.h": "a54d46ffe22c3245f4fb44593dc90b3f3b191b76",
           "tools/RifeTensorRTRuntime/CMakeLists.txt": "1eee12161fb41168e50537a730bde0ed2ae9e996",
           "tools/RifeTensorRTRuntime/D3D11InteropLock.h": "4e81bae03303b2123ad629086b89ff19a147fdd9",
-          "tools/RifeTensorRTRuntime/EngineCacheFile.h": "c0c6e988d5ea7707ad01cbda1683ea631dcbcd6f",
+          "tools/RifeTensorRTRuntime/EngineBuilder.h": "316ee1e4d7cda41106dde656539a289b6df44c3e",
+          "tools/RifeTensorRTRuntime/EngineCacheFile.h": "450e3261eafbab0751276e822b81d942d4291877",
+          "tools/RifeTensorRTRuntime/EngineCachePolicy.h": "27ed505eb5003195a4ea59c6684492aa4a306ff3",
           "tools/RifeTensorRTRuntime/EngineProfile.h": "4f96784e4f8010d0fb8f8e4181947e51fab8029b",
-          "tools/RifeTensorRTRuntime/FeatureReuseEngine.h": "4a6b0937948b67f5f3347fed7bd1a4ce164cf60e",
+          "tools/RifeTensorRTRuntime/FeatureReuseEngine.h": "0544be741e1ab1cacc93178ea8f29a8289762c09",
           "tools/RifeTensorRTRuntime/PackedInputReuse.h": "ea7c71c7fcf4562c428b7d7857137b2d8ae252a4",
           "tools/RifeTensorRTRuntime/RifeInputTimestep.h": "b99d8ef851ebab01a6bac3bf39a1464c774db37f",
           "tools/RifeTensorRTRuntime/RifeKernels.cu": "6d271f8774325b7d71f160d540a00021bea00dba",
           "tools/RifeTensorRTRuntime/RifeKernels.h": "6177ecad41b0b0ea11f3255bda1c8790b5c9dc82",
           "tools/RifeTensorRTRuntime/RifeRequestCompatibility.h": "e78c2a1a3d924fd8e21d3a1f32d9fdaacba21a65",
-          "tools/RifeTensorRTRuntime/RifeTensorRTRuntime.cpp": "35e36fdd0a5957a289daefdd0a0d02d0a80dc393",
+          "tools/RifeTensorRTRuntime/RifeTensorRTRuntime.cpp": "0106b8abe290259719d10ff9e68f00d5f93d0170",
           "tools/RifeTensorRTRuntime/RifeWarpPlugin.cu": "6a975d82a01fa43f3630b06a06617985da19ec43",
           "tools/RifeTensorRTRuntime/RifeWarpPlugin.h": "f06ec00009e83711bcbd3dac2f7ec64bcc621390",
           "tools/RifeTensorRTRuntime/RuntimeCreation.h": "0e47a5682445cf2b52755eb02b0e385834ce790d"
         },
-        "sourceFingerprint": "d3c440729f235541ffbe17df6c13bc449dcd7bc8b65a1722511e9ebc7bab0ba0",
-        "releaseTag": "mpcvr-deps-rife-runtime-d3c440729f235541",
+        "sourceFingerprint": "f04fa41d9e4cbc66fa65b50a11d8dc6cfbbe484153bda82308add17bfc02c9ef",
+        "releaseTag": "mpcvr-deps-rife-runtime-f04fa41d9e4cbc66",
         "schemaVersion": 1,
         "sourceRepository": "marcmy/VideoRenderer",
-        "sourceCommit": "2d587b2e26a1db0352c0a22692d58514490fd05b",
+        "sourceCommit": "e26fb6569c282e571d25be94dcfb0a28bd6a6130",
         "provenance": {
           "operation": "validated dependency build",
           "repackaged": true
@@ -73,9 +75,9 @@
         },
         "files": {
           "MPCVR-RIFE-Runtime.zip": {
-            "sha256": "37afa6f4d913afb92cabf4543af96cd4e4b24e135acbf8a8674d8b35b6006369",
-            "bytes": 961189,
-            "url": "https://github.com/marcmy/VideoRenderer-Dependencies/releases/download/mpcvr-deps-rife-runtime-d3c440729f235541/MPCVR-RIFE-Runtime.zip"
+            "sha256": "125102389b71d02a5f10e182e8807d09193037d91d7636fcffcb8bee57962895",
+            "bytes": 950933,
+            "url": "https://github.com/marcmy/VideoRenderer-Dependencies/releases/download/mpcvr-deps-rife-runtime-f04fa41d9e4cbc66/MPCVR-RIFE-Runtime.zip"
           },
           "MPCVR-RIFE-Libraries.zip": {
             "sha256": "585aa136ab4addc7fa5c818600e83fda8302f363407cb1dd598f0f86226f9ef3",
@@ -88,9 +90,9 @@
             "url": "https://github.com/marcmy/VideoRenderer-Dependencies/releases/download/mpcvr-deps-rife-runtime-ceea2fb98113c882/runtime-manifest.json"
           },
           "SHA256SUMS.txt": {
-            "sha256": "5f84337ca7ee55e9ca3713416b03d0a4b4f47250a11d8398be5c7e90a2d22ebb",
+            "sha256": "f392d11eaec819c59db730bd106101ed6aed4dc3bac8a51facfb319a29a3712d",
             "bytes": 531,
-            "url": "https://github.com/marcmy/VideoRenderer-Dependencies/releases/download/mpcvr-deps-rife-runtime-d3c440729f235541/SHA256SUMS.txt"
+            "url": "https://github.com/marcmy/VideoRenderer-Dependencies/releases/download/mpcvr-deps-rife-runtime-f04fa41d9e4cbc66/SHA256SUMS.txt"
           },
           "MPCVR-RIFE-sm75.zip": {
             "sha256": "9df99ca8580e7ad83bf4abc9bc0ef5c3dd08f0a715ca1502d05e9a70f2977b23",
