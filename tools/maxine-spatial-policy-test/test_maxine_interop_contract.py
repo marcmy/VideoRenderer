@@ -17,10 +17,25 @@ assert '"cuImportExternalSemaphore"' in maxine
 assert '"cuWaitExternalSemaphoresAsync"' in maxine
 assert '"cuSignalExternalSemaphoresAsync"' in maxine
 
-# 2. Safe teardown: DrainPendingCudaInputs(true) before destroying D3D/external resources or effect
+# 2. Safe teardown: DrainPendingCudaInputs(true) before destroying D3D/external resources or effect,
+#    and COM-owned texture pointers released strictly after external memory destruction.
 assert "DrainPendingCudaInputs(true);" in maxine
-assert maxine.index("DrainPendingCudaInputs(true);", maxine.index("void ReleaseD3DImages()")) < maxine.index("DestroyExternalSurface(extInput);")
+rel_idx = maxine.index("void ReleaseD3DImages()")
+assert maxine.index("DrainPendingCudaInputs(true);", rel_idx) < maxine.index("DestroyExternalSurface(extInput);", rel_idx)
+assert maxine.index("DestroyExternalSurface(extOutput);", rel_idx) < maxine.index("inputTexture.Release();", rel_idx)
+assert maxine.index("DestroyExternalSurface(extOutput);", rel_idx) < maxine.index("outputTexture.Release();", rel_idx)
 assert maxine.index("DrainPendingCudaInputs(true);", maxine.index("void ResetEffect()")) < maxine.index("NvVFX_DestroyEffect(effect);")
+assert "CComPtr<ID3D11Texture2D> inputTexture;" in maxine
+assert "CComPtr<ID3D11Texture2D> outputTexture;" in maxine
+
+# 2b. Fixed-slot async CUDA input ring (no single shared borrowedInput or unconditional cudaInputBound stall)
+assert "std::array<PendingCudaInput, MaxPendingCudaInputs> pendingCudaInputs" in maxine
+assert "AcquireCudaInputSlot()" in maxine
+assert "WaitForOldestPendingCudaInput()" in maxine
+assert "|| m_impl->cudaInputBound" not in maxine
+
+# 2c. Paired ExtMem input/output synchronization invariant
+assert "const bool useExtIn = !cudaInput && useExtOut && m_impl->extInput.IsValid();" in maxine
 
 # 3. Shared textures + fallback + native strength skip of redundant passes
 assert "Tex2D_DefaultShaderRTargetShared" in helper_h

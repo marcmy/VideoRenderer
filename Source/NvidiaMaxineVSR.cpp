@@ -506,13 +506,17 @@ struct CNvidiaMaxineVSR::Impl
 	NvCVImage gpuInput = {};
 	NvCVImage gpuSecond = {};
 	NvCVImage d3dSecond = {};
-	NvCVImage borrowedInput = {};
-	bool cudaInputBound = false;
+	static constexpr size_t MaxPendingCudaInputs = 2;
 	struct PendingCudaInput {
+		NvCVImage image = {};
 		CUevent doneEvent = nullptr;
 		std::shared_ptr<const void> owner;
+		uint64_t sequence = 0;
+		bool inUse = false;
 	};
-	std::vector<PendingCudaInput> pendingCudaInputs;
+	std::array<PendingCudaInput, MaxPendingCudaInputs> pendingCudaInputs = {};
+	uint64_t nextCudaInputSequence = 1;
+	bool cudaInputBound = false;
 	struct ImportedExternalSurface {
 		CUexternalMemory memory = nullptr;
 		CUmipmappedArray mipmapped = nullptr;
@@ -555,8 +559,8 @@ struct CNvidiaMaxineVSR::Impl
 	CComPtr<ID3D11Multithread> d3dMultithread;
 	CMaxineCompletionEvent graphicsInputCompletion;
 
-	ID3D11Texture2D* inputTexture = nullptr;
-	ID3D11Texture2D* outputTexture = nullptr;
+	CComPtr<ID3D11Texture2D> inputTexture;
+	CComPtr<ID3D11Texture2D> outputTexture;
 	bool attachedAllowExtMem = false;
 	unsigned quality = 0;
 	int requestedStrengthPercent = 100;
@@ -826,14 +830,34 @@ struct CNvidiaMaxineVSR::Impl
 		return true;
 	}
 
+	bool HasPendingCudaInputs() const noexcept
+	{
+		for (const auto& entry : pendingCudaInputs) {
+			if (entry.inUse) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	void ReleasePendingCudaInputSlot(PendingCudaInput& entry, bool cudaContextValid)
+	{
+		if (cudaContextValid && entry.doneEvent && CuEventDestroy) {
+			CuEventDestroy(entry.doneEvent);
+		}
+		entry.doneEvent = nullptr;
+		entry.owner.reset();
+		entry.image = {};
+		entry.sequence = 0;
+		entry.inUse = false;
+	}
+
 	void DrainPendingCudaInputs(bool waitAll)
 	{
-		if (pendingCudaInputs.empty()) {
-			return;
-		}
-		size_t keep = 0;
-		for (size_t i = 0; i < pendingCudaInputs.size(); ++i) {
-			auto& entry = pendingCudaInputs[i];
+		for (auto& entry : pendingCudaInputs) {
+			if (!entry.inUse) {
+				continue;
+			}
 			bool done = true;
 			if (entry.doneEvent) {
 				if (waitAll) {
@@ -848,19 +872,42 @@ struct CNvidiaMaxineVSR::Impl
 				}
 			}
 			if (done) {
-				if (entry.doneEvent && CuEventDestroy) {
-					CuEventDestroy(entry.doneEvent);
-				}
-				entry.doneEvent = nullptr;
-				entry.owner.reset();
-			} else {
-				if (keep != i) {
-					pendingCudaInputs[keep] = std::move(entry);
-				}
-				++keep;
+				ReleasePendingCudaInputSlot(entry, true);
 			}
 		}
-		pendingCudaInputs.resize(keep);
+	}
+
+	PendingCudaInput* WaitForOldestPendingCudaInput()
+	{
+		PendingCudaInput* oldest = nullptr;
+		for (auto& entry : pendingCudaInputs) {
+			if (entry.inUse && (!oldest || entry.sequence < oldest->sequence)) {
+				oldest = &entry;
+			}
+		}
+		if (!oldest) {
+			return &pendingCudaInputs[0];
+		}
+		if (oldest->doneEvent) {
+			if (CuEventSynchronize) {
+				CuEventSynchronize(oldest->doneEvent);
+			} else if (stream && CuStreamSynchronize) {
+				CuStreamSynchronize(stream);
+			}
+		}
+		ReleasePendingCudaInputSlot(*oldest, true);
+		return oldest;
+	}
+
+	PendingCudaInput* AcquireCudaInputSlot()
+	{
+		DrainPendingCudaInputs(false);
+		for (auto& entry : pendingCudaInputs) {
+			if (!entry.inUse) {
+				return &entry;
+			}
+		}
+		return WaitForOldestPendingCudaInput();
 	}
 
 	bool EnsureGpuTimingEvents()
@@ -1285,24 +1332,36 @@ struct CNvidiaMaxineVSR::Impl
 	void ReleaseD3DImages()
 	{
 		PrimaryCudaContextScope cudaContext(*this);
-		if (!cudaContext.IsValid()) {
-			return;
-		}
-		if ((extInput.IsValid() || extOutput.IsValid() || !pendingCudaInputs.empty())
-				&& stream && CuStreamSynchronize) {
-			CuStreamSynchronize(stream);
-		}
-		DrainPendingCudaInputs(true);
-		DestroyExternalSurface(extInput);
-		DestroyExternalSurface(extOutput);
-		DestroyExternalFences();
-		{
-			D3D11InteropLock interopLock(d3dMultithread);
-			if (NvCVImage_Dealloc) {
-				if (d3dInputRegistered) NvCVImage_Dealloc(&d3dInput);
-				if (d3dSecondRegistered) NvCVImage_Dealloc(&d3dSecond);
-				if (d3dOutputRegistered) NvCVImage_Dealloc(&d3dOutput);
+		if (cudaContext.IsValid()) {
+			if ((extInput.IsValid() || extOutput.IsValid() || HasPendingCudaInputs())
+					&& stream && CuStreamSynchronize) {
+				CuStreamSynchronize(stream);
 			}
+			DrainPendingCudaInputs(true);
+			DestroyExternalSurface(extInput);
+			DestroyExternalSurface(extOutput);
+			DestroyExternalFences();
+			{
+				D3D11InteropLock interopLock(d3dMultithread);
+				if (NvCVImage_Dealloc) {
+					if (d3dInputRegistered) NvCVImage_Dealloc(&d3dInput);
+					if (d3dSecondRegistered) NvCVImage_Dealloc(&d3dSecond);
+					if (d3dOutputRegistered) NvCVImage_Dealloc(&d3dOutput);
+				}
+			}
+		} else {
+			for (auto& entry : pendingCudaInputs) {
+				ReleasePendingCudaInputSlot(entry, false);
+			}
+			extInput = {};
+			extOutput = {};
+			if (extFences.hD3dToCuda) {
+				CloseHandle(extFences.hD3dToCuda);
+			}
+			if (extFences.hCudaToD3d) {
+				CloseHandle(extFences.hCudaToD3d);
+			}
+			extFences = {};
 		}
 		d3dInput = {};
 		d3dSecond = {};
@@ -1318,8 +1377,8 @@ struct CNvidiaMaxineVSR::Impl
 		attachedOutputHeight = 0;
 		attachedOutputFormat = NVCV_FORMAT_UNKNOWN;
 		attachedOutputType = NVCV_TYPE_UNKNOWN;
-		inputTexture = nullptr;
-		outputTexture = nullptr;
+		inputTexture.Release();
+		outputTexture.Release();
 		attachedAllowExtMem = false;
 		graphicsInputCompletion.Clear();
 		d3dMultithread.Release();
@@ -1381,9 +1440,9 @@ struct CNvidiaMaxineVSR::Impl
 		d3dMultithread->SetMultithreadProtected(TRUE);
 
 		if (allowExternalMemory && EnsureExternalFences(inputDevice)) {
-			TryImportSharedTexture(input, false, extInput);
-			TryImportSharedTexture(output, true, extOutput);
-			if (!extInput.IsValid() && !extOutput.IsValid()) {
+			if (TryImportSharedTexture(output, true, extOutput)) {
+				TryImportSharedTexture(input, false, extInput);
+			} else {
 				DestroyExternalFences();
 			}
 		}
@@ -1509,7 +1568,6 @@ struct CNvidiaMaxineVSR::Impl
 		}
 		effect = nullptr;
 		cudaInputBound = false;
-		borrowedInput = {};
 		ReleaseImages();
 		DestroyEffectStream();
 		quality = 0;
@@ -2423,8 +2481,8 @@ bool CNvidiaMaxineVSR::Process(
 
 	CComQIPtr<ID3D11DeviceContext4> context4(pDeviceContext);
 	const bool extFencesReady = m_impl->extFences.IsReady() && context4 != nullptr;
-	const bool useExtIn = !cudaInput && m_impl->extInput.IsValid() && extFencesReady;
 	const bool useExtOut = m_impl->extOutput.IsValid() && extFencesReady;
+	const bool useExtIn = !cudaInput && useExtOut && m_impl->extInput.IsValid();
 	m_impl->extMemInputUsed = useExtIn;
 	m_impl->extMemOutputUsed = useExtOut;
 
@@ -2447,18 +2505,24 @@ bool CNvidiaMaxineVSR::Process(
 
 	uint64_t extFenceValue = 0;
 	if (useExtIn || useExtOut) {
-		D3D11InteropLock interopLock(m_impl->d3dMultithread);
-		ID3D11ShaderResourceView* nullViews[3] = {};
-		pDeviceContext->PSSetShaderResources(0, std::size(nullViews), nullViews);
-		pDeviceContext->OMSetRenderTargets(0, nullptr, nullptr);
-		extFenceValue = m_impl->extFences.fenceValue + 1;
-		const HRESULT signalHr = context4->Signal(m_impl->extFences.d3dToCuda, extFenceValue);
+		HRESULT signalHr = S_OK;
+		{
+			D3D11InteropLock interopLock(m_impl->d3dMultithread);
+			ID3D11ShaderResourceView* nullViews[3] = {};
+			pDeviceContext->PSSetShaderResources(0, std::size(nullViews), nullViews);
+			pDeviceContext->OMSetRenderTargets(0, nullptr, nullptr);
+			extFenceValue = m_impl->extFences.fenceValue + 1;
+			signalHr = context4->Signal(m_impl->extFences.d3dToCuda, extFenceValue);
+			if (SUCCEEDED(signalHr)) {
+				m_impl->extFences.fenceValue = extFenceValue;
+				pDeviceContext->Flush();
+			}
+		}
 		if (FAILED(signalHr)) {
 			m_impl->status = std::format(L"D3D external fence signal failed: {}", HR2Str(signalHr));
+			m_impl->ReleaseD3DImages();
 			return Finish(false);
 		}
-		m_impl->extFences.fenceValue = extFenceValue;
-		pDeviceContext->Flush();
 	}
 
 	// Release any previously completed async RIFE CUDA input leases before launch.
@@ -2484,22 +2548,19 @@ bool CNvidiaMaxineVSR::Process(
 		m_impl->DrainPendingCudaInputs(false);
 	}
 
-	// Cap retained in-flight RIFE leases well below MPCVR_RIFE_CUDA_OUTPUT_SLOTS (8),
-	// and ensure no prior in-flight NvVFX_Run still references m_impl->borrowedInput
-	// before mutating it or rebinding SrcImage0.
-	if (!m_impl->pendingCudaInputs.empty()
-			&& (m_impl->pendingCudaInputs.size() >= 2 || m_impl->cudaInputBound)) {
-		m_impl->DrainPendingCudaInputs(true);
-	}
-
 	bool inputMapped = false;
 	bool outputMapped = false;
 	const wchar_t* failedOperation = L"NvVFX_SetImage(input)";
 	NvCV_Status code = NVCV_SUCCESS;
+	Impl::PendingCudaInput* cudaInputSlot = nullptr;
 	if (cudaInput) {
-		m_impl->borrowedInput = stagedBorrowedInput;
+		// Acquire a free descriptor slot (waiting only on the oldest in-flight
+		// slot if both ring slots are occupied) so each active NvVFX_Run keeps
+		// its own stable NvCVImage address and lease owner until its CUDA event completes.
+		cudaInputSlot = m_impl->AcquireCudaInputSlot();
+		cudaInputSlot->image = stagedBorrowedInput;
 		failedOperation = L"NvVFX_SetImage(CUDA input)";
-		code = m_impl->NvVFX_SetImage(m_impl->effect, "SrcImage0", &m_impl->borrowedInput);
+		code = m_impl->NvVFX_SetImage(m_impl->effect, "SrcImage0", &cudaInputSlot->image);
 		if (code == NVCV_SUCCESS) {
 			m_impl->cudaInputBound = true;
 		}
@@ -2568,13 +2629,16 @@ bool CNvidiaMaxineVSR::Process(
 	}
 
 	bool cudaInputAsyncRetired = false;
-	if (code == NVCV_SUCCESS && cudaInput && cudaInputKeepAlive
+	if (code == NVCV_SUCCESS && cudaInput && cudaInputSlot && cudaInputKeepAlive
 			&& m_impl->CuEventCreate && m_impl->CuEventRecord && m_impl->CuEventQuery
 			&& m_impl->CuEventSynchronize && m_impl->CuEventDestroy) {
 		CUevent doneEvent = nullptr;
 		if (m_impl->CuEventCreate(&doneEvent, CU_EVENT_DISABLE_TIMING) == CUDA_SUCCESS && doneEvent) {
 			if (m_impl->CuEventRecord(doneEvent, m_impl->stream) == CUDA_SUCCESS) {
-				m_impl->pendingCudaInputs.push_back({doneEvent, std::move(cudaInputKeepAlive)});
+				cudaInputSlot->doneEvent = doneEvent;
+				cudaInputSlot->owner = std::move(cudaInputKeepAlive);
+				cudaInputSlot->sequence = m_impl->nextCudaInputSequence++;
+				cudaInputSlot->inUse = true;
 				cudaInputAsyncRetired = true;
 				m_impl->cudaInputAsyncUsed = true;
 			} else {
@@ -2661,6 +2725,10 @@ bool CNvidiaMaxineVSR::Process(
 		const CUresult completed = m_impl->CuStreamSynchronize(m_impl->stream);
 		const NvCV_Status restored = m_impl->NvVFX_SetImage(m_impl->effect, "SrcImage0", &m_impl->gpuInput);
 		m_impl->cudaInputBound = false;
+		m_impl->DrainPendingCudaInputs(false);
+		if (cudaInputSlot) {
+			cudaInputSlot->image = {};
+		}
 		if (code == NVCV_SUCCESS && (completed != CUDA_SUCCESS || restored != NVCV_SUCCESS)) {
 			code = restored != NVCV_SUCCESS ? restored : -1;
 			failedOperation = L"CUDA input completion/rebind";
