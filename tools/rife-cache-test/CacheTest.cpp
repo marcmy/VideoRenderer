@@ -1,4 +1,5 @@
 #include "../RifeTensorRTRuntime/EngineCacheFile.h"
+#include "../RifeTensorRTRuntime/EngineCachePolicy.h"
 #include "../RifeTensorRTRuntime/EngineProfile.h"
 #include "../RifeTensorRTRuntime/RuntimeCreation.h"
 #include <array>
@@ -110,6 +111,72 @@ void ProfileCases() {
         }
     }
 }
+void LongPathAndPolicyCases(const std::filesystem::path& root) {
+    // ExtendedWindowsPath normalization: short paths stay unprefixed, >=240-char
+    // paths get \\?\ or \\?\UNC\, already-extended paths stay idempotent.
+    const auto shortPath = root / L"short.plan";
+    const auto shortExt = ExtendedWindowsPath(shortPath);
+    Check(shortExt.rfind(L"\\\\?\\", 0) != 0, "short path unexpectedly received extended prefix");
+    const std::filesystem::path alreadyExtended(L"\\\\?\\C:\\temp\\already.plan");
+    Check(ExtendedWindowsPath(alreadyExtended) == L"\\\\?\\C:\\temp\\already.plan", "already-extended path was altered");
+    const std::filesystem::path longUnc(L"\\\\server\\share\\" + std::wstring(245, L'u') + L".plan");
+    Check(ExtendedWindowsPath(longUnc).rfind(L"\\\\?\\UNC\\server\\share\\", 0) == 0, "long UNC path did not use \\\\?\\UNC\\ prefix");
+
+    // Reproduce the MAX_PATH (>260) feature-reuse cache failure and verify atomic write,
+    // atomic replacement, ReadFileBytes round-trip, and zero staging leftovers.
+    const auto deepDir = root / L"longpath_a_0123456789_0123456789_0123456789"
+        / L"longpath_b_0123456789_0123456789_0123456789"
+        / L"longpath_c_0123456789_0123456789_0123456789";
+    const auto deepPlan = deepDir
+        / L"rife46_9aa603c79ba48037_abi2_trt11_5_cc75_NVIDIA_GeForce_RTX_2070_SUPER_1920x1152_static_pairfeatures_v2_1920x1088_synth_w7_0123456789abcdef.plan";
+    Check(deepPlan.wstring().size() > 280, "deep cache fixture did not exceed MAX_PATH");
+    Check(ExtendedWindowsPath(deepPlan).rfind(L"\\\\?\\", 0) == 0, "deep path did not receive \\\\?\\ prefix");
+    std::vector<uint8_t> deepFirst(65539, 0x5A), deepSecond(12345, 0xC3);
+    Check(WriteFileAtomically(deepPlan, deepFirst.data(), deepFirst.size()), "WriteFileAtomically failed above MAX_PATH");
+    Check(ReadFileBytes(deepPlan) == deepFirst, "ReadFileBytes failed above MAX_PATH");
+    Check(WriteFileAtomically(deepPlan, deepSecond.data(), deepSecond.size()), "atomic replace failed above MAX_PATH");
+    Check(ReadFileBytes(deepPlan) == deepSecond, "replaced file readback failed above MAX_PATH");
+    NoStagingFiles(std::filesystem::path(ExtendedWindowsPath(deepDir)));
+    std::error_code cleanupErr;
+    std::filesystem::remove_all(std::filesystem::path(ExtendedWindowsPath(root / L"longpath_a_0123456789_0123456789_0123456789")), cleanupErr);
+
+    // Zero-bloat detector: byte-exact match against naive loop across unaligned slices,
+    // plus healthy / small / 4 MiB zero-run / >50% zero-ratio classification.
+    std::vector<uint8_t> pattern(103, 0x7E);
+    for (size_t i = 3; i < 29; ++i) pattern[i] = 0;
+    for (size_t i = 41; i < 77; ++i) pattern[i] = 0;
+    for (size_t offset = 0; offset < 9; ++offset) {
+        const auto fast = InspectRifeEngineZeroBloat(pattern.data() + offset, pattern.size() - offset);
+        size_t refZeros = 0, refCur = 0, refMax = 0;
+        for (size_t i = offset; i < pattern.size(); ++i) {
+            if (pattern[i] == 0) { ++refZeros; if (++refCur > refMax) refMax = refCur; }
+            else refCur = 0;
+        }
+        Check(fast.totalBytes == pattern.size() - offset && fast.zeroBytes == refZeros && fast.maxZeroRun == refMax,
+            "64-bit bloat scanner disagreed with byte reference");
+    }
+    std::vector<uint8_t> smallZero((3u << 20), 0);
+    Check(!InspectRifeEngineZeroBloat(smallZero.data(), smallZero.size()).IsBloated(), "small <4 MiB payload flagged as bloated");
+    std::vector<uint8_t> healthy((6u << 20), 0x42);
+    for (size_t i = 0; i < healthy.size(); i += 20) healthy[i] = 0; // 5% sparse zeros
+    Check(!InspectRifeEngineZeroBloat(healthy.data(), healthy.size()).IsBloated(), "healthy 5%-zero plan flagged as bloated");
+    std::vector<uint8_t> bloatedRun((5u << 20), 0x11);
+    std::fill(bloatedRun.begin() + 1024, bloatedRun.begin() + 1024 + (4u << 20), uint8_t{0});
+    Check(InspectRifeEngineZeroBloat(bloatedRun.data(), bloatedRun.size()).IsBloated(), "4 MiB contiguous zero run missed");
+    std::vector<uint8_t> bloatedRatio((9u << 20), 0x22);
+    for (size_t i = 0; i < bloatedRatio.size(); i += 3) { bloatedRatio[i] = 0; if (i + 1 < bloatedRatio.size()) bloatedRatio[i + 1] = 0; }
+    Check(InspectRifeEngineZeroBloat(bloatedRatio.data(), bloatedRatio.size()).IsBloated(), ">50% zero-inflated >=8 MiB plan missed");
+
+    // Timing cache filename & selective tiling suffix contract.
+    Check(RifeTimingCacheFileName(11, 5, 7, 5, "NVIDIA_GeForce_RTX_2070_SUPER")
+        == "rife_timing_cache_trt11_5_cc75_NVIDIA_GeForce_RTX_2070_SUPER.bin",
+        "timing cache filename format changed");
+    Check(RifeTilingCacheSuffix(RifeTilingLevel::Default).empty(), "default tiling added a cache suffix");
+    Check(RifeTilingCacheSuffix(RifeTilingLevel::Moderate) == "_tl2", "moderate tiling suffix changed");
+    Check(SelectRifeTilingLevel(true, true, true, true) == RifeTilingLevel::Default
+        && SelectRifeTilingLevel(false, false, true, false) == RifeTilingLevel::Default,
+        "selective tiling policy diverged from validated default");
+}
 }
 
 int wmain(int argc, wchar_t** argv) {
@@ -166,6 +233,7 @@ int wmain(int argc, wchar_t** argv) {
         NoStagingFiles(root);
         CreationCases();
         ProfileCases();
+        LongPathAndPolicyCases(root);
         std::cout << "PASS " << checks << " cache/creation checks; " << successes
             << '/' << writers << " concurrent saves; CPU only\n";
         return 0;

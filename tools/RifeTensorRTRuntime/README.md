@@ -127,8 +127,40 @@ Normal inputs with a padded dimension below 128 use a separate profile whose
 minimum includes the requested size. Its cache suffix records the reduced minima;
 existing normal and Boost cache names are unchanged. Original and feature-stage
 plans use private staging files and checked replacement without deleting the
-previous plan on publication failure. A failed save reports its path to the debug
-log; the already-built engine remains usable in memory.
+previous plan on publication failure. Both plan reads and atomic writes normalize
+paths approaching or exceeding `MAX_PATH` (260 characters) to extended Windows
+paths (`\\?\...` / `\\?\UNC\...`) so long feature-reuse plan names persist even
+in host players without a `longPathAware` manifest. A failed save reports its
+path to the debug log; the already-built engine remains usable in memory.
+
+### Persistent timing cache, TensorRT 11 `#4841` bloat prevention, and tiling
+
+Engine builds (`EngineBuilder.h`, `EngineCachePolicy.h`) attach a persistent
+TensorRT `ITimingCache` stored beside the `.plan` files as
+`rife_timing_cache_trt<major>_<minor>_cc<cc>_<gpu>.bin`. Concurrent initializers
+combine newly collected entries with any on-disk cache before writing atomically,
+and corrupt or version-mismatched timing caches fall back cleanly to an empty
+cache. The RIFE runtime installer preserves timing caches matching the installed
+TensorRT major.minor version across upgrades and prunes stale TensorRT versions.
+
+On TensorRT 11+, cold engine builds without a populated timing cache can suffer
+from multi-megabyte contiguous zero-padding inflation (`NVIDIA/TensorRT#4841`),
+bloating 12 MiB plans to 42-123 MiB on disk and wasting 70-160 MiB of resident
+VRAM. After persisting the newly populated timing cache, `BuildSerializedRifeEngine`
+inspects the serialized output with `InspectRifeEngineZeroBloat`; when zero
+inflation is detected (`>= 4 MiB` contiguous zeros or `> 50%` zeros in a
+`>= 8 MiB` plan), it performs one fast warm-cache rebuild from the in-memory
+timing cache, eliminating the bloat. Existing `#4841`-bloated `.plan` files
+found on disk during load are likewise detected and rebuilt once into compact
+plans; healthy cached plans load directly without rebuilding.
+
+Selective tiling (`SelectRifeTilingLevel`) keeps TensorRT's default tiling level
+across the bundled models (4.4, 4.6, 4.15 Lite, 4.25 Lite). Controlled warm-plan
+benchmarks across all four models and flow-reuse modes on TensorRT 11.5 showed
+that once persistent timing caches and `#4841` recovery are enabled,
+`TilingOptimizationLevel::kMODERATE` added 8-21 s to cold builds with no
+steady-state latency benefit (and small regressions on 4.15 Lite), while default
+tiling preserves existing `.plan` cache filenames.
 
 Feature reuse (`FeatureReuseEngine.h`) builds two fixed-shape stages from the
 hash-qualified sidecars: a six-channel image encoder and the remaining

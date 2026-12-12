@@ -360,6 +360,8 @@ jobs:
             Set-Content -LiteralPath (Join-Path $installRoot 'cache\fixture.plan') -Value 'cached engine' -Encoding ASCII
             $compatiblePlan = Join-Path $installRoot 'cache\rife46_0123456789abcdef_abi2_trt11_5_cc75_fixture.plan'
             Set-Content -LiteralPath $compatiblePlan -Value 'compatible engine' -Encoding ASCII
+            $compatibleTimingCache = Join-Path $installRoot 'cache\rife_timing_cache_trt11_5_cc75_fixture.bin'
+            Set-Content -LiteralPath $compatibleTimingCache -Value 'compatible timing cache' -Encoding ASCII
             $before = Get-TreeHashes -Path $installRoot
 
             & $hostExe -NoLogo -NoProfile -ExecutionPolicy Bypass -File $script `
@@ -377,6 +379,8 @@ jobs:
 
             $stalePlan = Join-Path $installRoot 'cache\rife46_0123456789abcdef_abi2_trt11_4_cc75_fixture.plan'
             Set-Content -LiteralPath $stalePlan -Value 'old engine' -Encoding ASCII
+            $staleTimingCache = Join-Path $installRoot 'cache\rife_timing_cache_trt11_4_cc75_fixture.bin'
+            Set-Content -LiteralPath $staleTimingCache -Value 'old timing cache' -Encoding ASCII
             $rollbackBefore = Get-TreeHashes -Path $installRoot
             $failureOutput = & $hostExe -NoLogo -NoProfile -ExecutionPolicy Bypass -File $script `
               -RuntimeBundleRoot $bundle `
