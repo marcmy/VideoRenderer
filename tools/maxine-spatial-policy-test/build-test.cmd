@@ -27,4 +27,6 @@ if errorlevel 1 exit /b %errorlevel%
 cl /nologo /std:c++20 /EHsc /W4 /WX /D_WIN64 "%FIXTURE%\MaxineTargetTest.cpp" /Fo:"%FIXTURE%\MaxineTargetTest.obj" /Fe:"%FIXTURE%\MaxineTargetTest.exe"
 if errorlevel 1 exit /b %errorlevel%
 "%FIXTURE%\MaxineTargetTest.exe"
+if errorlevel 1 exit /b %errorlevel%
+call py -3 test_maxine_interop_contract.py
 exit /b %errorlevel%

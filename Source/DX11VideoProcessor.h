@@ -307,6 +307,8 @@ private:
 	CSize m_MaxineVSRSize;
 	int m_iMaxineResolvedMode = -1;
 	bool m_bMaxineOversampleClamped = false;
+	bool m_bMaxineOversampleGuarded = false;
+	bool m_bMaxineNativeStrengthUsed = false;
 	std::wstring m_strMaxineVSRStatus = L"Disabled";
 	std::wstring m_strMaxinePipeline;
 	std::wstring m_strMaxineRuntimeInfo;
@@ -565,8 +567,12 @@ private:
 		bool sourceAlreadyOriented, CSize& targetSize, bool& upscaleNeeded);
 	bool ApplyMaxine(Tex2D_t*& pInputTexture, CRect& srcRect, const CSize& sourceSize,
 		const CSize& targetSize, bool upscaleNeeded, bool forceInputStaging,
-		const MpcvrRifeCudaOutput* cudaInput = nullptr);
+		const MpcvrRifeCudaOutput* cudaInput = nullptr,
+		std::shared_ptr<const void> cudaInputKeepAlive = {},
+		bool allowShaderAmountFallback = true);
 	unsigned ResolveMaxineUpscaleMode() const;
+	bool CanUseNativeMaxineStrength(bool upscaleNeeded) const;
+	void GetMaxineGpuCapability(int& computeCapability, uint64_t& totalVramBytes) const;
 	void UpdateTexures();
 public:
 	bool PrepareRifeSource(IMediaSample* pSample, ID3D11Texture2D* target, REFERENCE_TIME& sourceTime, UINT alignment = 32u);
@@ -612,6 +618,8 @@ private:
 	CSize m_RifePreparedMaxineSize;
 	int m_RifePreparedMaxineMode = -1;
 	bool m_RifePreparedMaxineOversampleClamped = false;
+	bool m_RifePreparedMaxineOversampleGuarded = false;
+	bool m_RifePreparedMaxineNativeStrengthUsed = false;
 	std::wstring m_RifePreparedMaxinePipeline, m_RifePreparedMaxineStatus;
 	UINT m_RifeRenderingSurface = UINT_MAX;
 	void UpdatePostScaleTexures();

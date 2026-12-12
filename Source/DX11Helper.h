@@ -27,6 +27,7 @@ enum Tex2DType {
 	Tex2D_DefaultRTarget,
 	Tex2D_DefaultShader,
 	Tex2D_DefaultShaderRTarget,
+	Tex2D_DefaultShaderRTargetShared,
 	Tex2D_DynamicShaderWrite,
 	Tex2D_DynamicShaderWriteNoSRV,
 	Tex2D_StagingRead,
@@ -45,11 +46,30 @@ struct Tex2D_t
 			return E_FAIL;
 		}
 
-		if (format == desc.Format && width == desc.Width && height == desc.Height) {
+		const D3D11_TEXTURE2D_DESC desired = CreateTex2DDesc(format, width, height, type);
+		if (pTexture && format == desc.Format && width == desc.Width && height == desc.Height
+				&& desired.Usage == desc.Usage && desired.BindFlags == desc.BindFlags
+				&& desired.CPUAccessFlags == desc.CPUAccessFlags && desired.MiscFlags == desc.MiscFlags) {
 			return S_OK;
 		}
 
 		return Create(pDevice, format, width, height, type);
+	}
+
+	HRESULT CheckCreateSharedOrDefault(ID3D11Device* pDevice, const DXGI_FORMAT format, const UINT width, const UINT height) {
+		if (!width || !height) {
+			return E_FAIL;
+		}
+		if (pTexture && format == desc.Format && width == desc.Width && height == desc.Height
+				&& (desc.BindFlags & (D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET)) == (D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET)
+				&& desc.Usage == D3D11_USAGE_DEFAULT && desc.CPUAccessFlags == 0) {
+			return S_OK;
+		}
+		HRESULT hr = Create(pDevice, format, width, height, Tex2D_DefaultShaderRTargetShared);
+		if (SUCCEEDED(hr)) {
+			return hr;
+		}
+		return Create(pDevice, format, width, height, Tex2D_DefaultShaderRTarget);
 	}
 
 	HRESULT Create(ID3D11Device* pDevice, const DXGI_FORMAT format, const UINT width, const UINT height, const Tex2DType type) {

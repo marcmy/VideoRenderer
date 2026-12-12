@@ -86,3 +86,50 @@ constexpr MaxineSpatialSize ResolveMaxineMatchOutputBaseSize(
 		ScaleMaxineDimension(source.height, targetShort, sourceShort)
 	};
 }
+
+// Empirically verified on Maxine SDK 1.3.0.0: Standard (1-4) and High-Bitrate
+// (16-19) VSR modes run natively at 1:1 (e.g. 1080p -> 1080p) without forcing
+// oversampling or falling back to Deblur. Mode 0 (Bicubic) has no AI effect at
+// 1:1, and Streaming modes (21/23) remain upscale-only.
+constexpr bool MaxineModeSupportsSameSize(const unsigned mode) noexcept
+{
+	return (mode >= 1u && mode <= 4u) || (mode >= 16u && mode <= 19u);
+}
+
+// SDK 1.3.0.0 accepts NvVFX_SetF32("Strength", s) across Standard (1-4),
+// Deblur (12-15), High-Bitrate (16-19), and Streaming (21/23) modes as a
+// pre-clamp floating-point residual scale.
+constexpr bool MaxineModeSupportsNativeStrength(const unsigned mode) noexcept
+{
+	return (mode >= 1u && mode <= 4u)
+		|| (mode >= 12u && mode <= 15u)
+		|| (mode >= 16u && mode <= 19u)
+		|| mode == 21u || mode == 23u;
+}
+
+// High-Bitrate Ultra (mode 19) exhibits a severe Turing latency cliff (~205 ms
+// at 1080p -> 1620p vs ~21.8 ms at 1080p -> 1080p) when output oversampling
+// exceeds 1080p on 8 GB Turing GPUs. Suppress oversampling on that combination.
+constexpr bool ShouldGuardMaxineM19Oversample(
+		const unsigned mode,
+		const int oversample,
+		const MaxineSpatialSize baseTarget,
+		const int computeCapability,
+		const uint64_t totalVramBytes) noexcept
+{
+	constexpr unsigned MaxineHighBitrateUltra = 19u;
+	constexpr uint64_t MaxGuardedVramBytes = 9ull * 1024ull * 1024ull * 1024ull;
+	constexpr uint64_t FullHdPixels = 1920ull * 1080ull;
+	if (mode != MaxineHighBitrateUltra || oversample <= 100) {
+		return false;
+	}
+	if (computeCapability < 70 || computeCapability >= 80) {
+		return false;
+	}
+	if (totalVramBytes == 0 || totalVramBytes > MaxGuardedVramBytes) {
+		return false;
+	}
+	const uint64_t oversampledW = (static_cast<uint64_t>(baseTarget.width) * static_cast<uint64_t>(oversample) + 50ull) / 100ull;
+	const uint64_t oversampledH = (static_cast<uint64_t>(baseTarget.height) * static_cast<uint64_t>(oversample) + 50ull) / 100ull;
+	return oversampledW * oversampledH > FullHdPixels;
+}

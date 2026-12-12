@@ -278,7 +278,7 @@ CMpcVideoRenderer::CMpcVideoRenderer(LPUNKNOWN pUnk, HRESULT* phr)
 			// Version 1 stored literal multipliers 2 and 4. Version 2 stores percent.
 			if (dw == 2) dw = MAXINE_SCALE_2X;
 			if (dw == 4) dw = MAXINE_SCALE_4X;
-			if (dw == MAXINE_SCALE_MatchOutput || dw == MAXINE_SCALE_4_3X || dw == MAXINE_SCALE_1_5X
+			if (dw == MAXINE_SCALE_MatchOutput || dw == MAXINE_SCALE_1X || dw == MAXINE_SCALE_4_3X || dw == MAXINE_SCALE_1_5X
 					|| dw == MAXINE_SCALE_2X || dw == MAXINE_SCALE_3X || dw == MAXINE_SCALE_4X) {
 				m_Sets.iMaxineScale = static_cast<int>(dw);
 			}

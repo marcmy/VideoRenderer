@@ -846,6 +846,9 @@ void CDX11VideoProcessor::ReleaseVP()
 	m_MaxineVSRInputSize = CSize(0, 0);
 	m_MaxineVSRSize = CSize(0, 0);
 	m_iMaxineResolvedMode = -1;
+	m_bMaxineOversampleClamped = false;
+	m_bMaxineOversampleGuarded = false;
+	m_bMaxineNativeStrengthUsed = false;
 	m_strMaxinePipeline.clear();
 	m_strMaxineRuntimeInfo.clear();
 	m_TexMaxineInput.Release();
@@ -3988,6 +3991,35 @@ unsigned CDX11VideoProcessor::ResolveMaxineUpscaleMode() const
 	}
 }
 
+bool CDX11VideoProcessor::CanUseNativeMaxineStrength(const bool upscaleNeeded) const
+{
+#ifdef _WIN64
+	if (m_iMaxineOperation == MAXINE_OPERATION_Upscale) {
+		if (m_iMaxineSourceMode == MAXINE_SOURCE_Bicubic || !upscaleNeeded) {
+			return false;
+		}
+		if (m_iMaxineDenoise != MAXINE_FILTER_Off || m_iMaxineDeblur != MAXINE_FILTER_Off) {
+			return false;
+		}
+		return m_MaxineVSR.CanUseNativeStrength(ResolveMaxineUpscaleMode());
+	}
+	if (m_iMaxineOperation == MAXINE_OPERATION_Deblur) {
+		if (m_iMaxineDeblur == MAXINE_FILTER_Off) {
+			return false;
+		}
+		return m_MaxineDeblur.CanUseNativeStrength(11u + static_cast<unsigned>(m_iMaxineDeblur));
+	}
+#else
+	UNREFERENCED_PARAMETER(upscaleNeeded);
+#endif
+	return false;
+}
+
+void CDX11VideoProcessor::GetMaxineGpuCapability(int& computeCapability, uint64_t& totalVramBytes) const
+{
+	MaxineGetGpuInfo(m_iMaxineGPU, computeCapability, totalVramBytes);
+}
+
 bool CDX11VideoProcessor::GetMaxineVSRTargetSize(const CRect& dstRect, CSize& targetSize, bool& upscaleNeeded)
 {
 	return GetMaxineVSRTargetSizeForInput(dstRect,
@@ -4001,17 +4033,19 @@ bool CDX11VideoProcessor::GetMaxineVSRTargetSizeForInput(const CRect& dstRect, c
 	targetSize = CSize(0, 0);
 	upscaleNeeded = false;
 	m_bMaxineOversampleClamped = false;
+	m_bMaxineOversampleGuarded = false;
 
 #ifdef _WIN64
 	if (m_iMaxineOperation == MAXINE_OPERATION_Disabled) {
 		m_strMaxineVSRStatus = L"Disabled";
 		return false;
 	}
-	if (m_iMaxineOperation == MAXINE_OPERATION_Upscale
-            && m_iMaxineSourceMode != MAXINE_SOURCE_Bicubic && m_iMaxineAmount == 0) {
-        m_strMaxineVSRStatus = L"AI amount 0%: normal resizing (Maxine bypassed)";
-        return false;
-    }
+	if (((m_iMaxineOperation == MAXINE_OPERATION_Upscale && m_iMaxineSourceMode != MAXINE_SOURCE_Bicubic)
+				|| m_iMaxineOperation == MAXINE_OPERATION_Deblur)
+			&& m_iMaxineAmount == 0) {
+		m_strMaxineVSRStatus = L"AI amount 0%: normal resizing (Maxine bypassed)";
+		return false;
+	}
 	if (m_VendorId != PCIV_NVIDIA) {
 		m_strMaxineVSRStatus = L"Requires an NVIDIA GPU";
 		return false;
@@ -4058,6 +4092,7 @@ bool CDX11VideoProcessor::GetMaxineVSRTargetSizeForInput(const CRect& dstRect, c
 		return true;
 	}
 
+	const unsigned resolvedMode = ResolveMaxineUpscaleMode();
 	unsigned long long targetWidth = 0;
 	unsigned long long targetHeight = 0;
 	if (m_iMaxineScale == MAXINE_SCALE_MatchOutput) {
@@ -4093,7 +4128,16 @@ bool CDX11VideoProcessor::GetMaxineVSRTargetSizeForInput(const CRect& dstRect, c
 			return false;
 		}
 
-		const int oversample = NormalizeMaxineOversample(m_iMaxineOversample);
+		int oversample = NormalizeMaxineOversample(m_iMaxineOversample);
+		if (oversample > MAXINE_OVERSAMPLE_Off) {
+			int gpuCC = 0;
+			uint64_t gpuVram = 0;
+			GetMaxineGpuCapability(gpuCC, gpuVram);
+			if (ShouldGuardMaxineM19Oversample(resolvedMode, oversample, baseTarget, gpuCC, gpuVram)) {
+				oversample = MAXINE_OVERSAMPLE_Off;
+				m_bMaxineOversampleGuarded = true;
+			}
+		}
 		targetWidth = (static_cast<unsigned long long>(baseTarget.width) * oversample + 50ull) / 100ull;
 		targetHeight = (static_cast<unsigned long long>(baseTarget.height) * oversample + 50ull) / 100ull;
 
@@ -4112,7 +4156,7 @@ bool CDX11VideoProcessor::GetMaxineVSRTargetSizeForInput(const CRect& dstRect, c
 	}
 	else {
 		const int scale = m_iMaxineScale;
-		if (scale != MAXINE_SCALE_4_3X && scale != MAXINE_SCALE_1_5X
+		if (scale != MAXINE_SCALE_1X && scale != MAXINE_SCALE_4_3X && scale != MAXINE_SCALE_1_5X
 				&& scale != MAXINE_SCALE_2X && scale != MAXINE_SCALE_3X && scale != MAXINE_SCALE_4X) {
 			m_strMaxineVSRStatus = L"Invalid Maxine output-size setting";
 			return false;
@@ -4138,21 +4182,28 @@ bool CDX11VideoProcessor::GetMaxineVSRTargetSizeForInput(const CRect& dstRect, c
 		return false;
 	}
 
-	upscaleNeeded = targetWidth > sourceWidth || targetHeight > sourceHeight;
-	if (!upscaleNeeded) {
+	const bool enlarged = targetWidth > sourceWidth || targetHeight > sourceHeight;
+	upscaleNeeded = enlarged;
+	if (!enlarged) {
 		targetWidth = sourceWidth;
 		targetHeight = sourceHeight;
-		if (m_iMaxineDenoise == MAXINE_FILTER_Off && m_iMaxineDeblur == MAXINE_FILTER_Off) {
+		if (MaxineModeSupportsSameSize(resolvedMode)) {
+			upscaleNeeded = true;
+		} else if (m_iMaxineDenoise == MAXINE_FILTER_Off && m_iMaxineDeblur == MAXINE_FILTER_Off) {
 			m_strMaxineVSRStatus = L"Player output does not require upscaling";
 			return false;
 		}
 	}
 
 	targetSize = CSize(static_cast<int>(targetWidth), static_cast<int>(targetHeight));
-	m_strMaxineVSRStatus = upscaleNeeded ? L"Eligible for Maxine upscaling" : L"Eligible for cleanup passes";
+	m_strMaxineVSRStatus = enlarged
+		? L"Eligible for Maxine upscaling"
+		: (upscaleNeeded ? L"Eligible for native 1:1 Maxine enhancement" : L"Eligible for cleanup passes");
 	return true;
 #else
 	UNREFERENCED_PARAMETER(dstRect);
+	UNREFERENCED_PARAMETER(sourceSize);
+	UNREFERENCED_PARAMETER(sourceAlreadyOriented);
 	m_strMaxineVSRStatus = L"Requires a 64-bit build";
 	return false;
 #endif
@@ -4160,13 +4211,15 @@ bool CDX11VideoProcessor::GetMaxineVSRTargetSizeForInput(const CRect& dstRect, c
 
 bool CDX11VideoProcessor::ApplyMaxine(Tex2D_t*& pInputTexture, CRect& srcRect, const CSize& sourceSize,
 		const CSize& targetSize, const bool upscaleNeeded, const bool forceInputStaging,
-		const MpcvrRifeCudaOutput* cudaInput)
+		const MpcvrRifeCudaOutput* cudaInput, std::shared_ptr<const void> cudaInputKeepAlive,
+		const bool allowShaderAmountFallback)
 {
 #ifdef _WIN64
 	m_bMaxineVSRUsed = false;
 	m_MaxineVSRInputSize = CSize(0, 0);
 	m_MaxineVSRSize = CSize(0, 0);
 	m_iMaxineResolvedMode = -1;
+	m_bMaxineNativeStrengthUsed = false;
 	m_strMaxinePipeline.clear();
 
 	if (!pInputTexture || !pInputTexture->pShaderResource || sourceSize.cx <= 0 || sourceSize.cy <= 0) {
@@ -4174,13 +4227,16 @@ bool CDX11VideoProcessor::ApplyMaxine(Tex2D_t*& pInputTexture, CRect& srcRect, c
 		return false;
 	}
 
-	// Amount affects the complete upscale/cleanup pipeline. Native VSR
-	// strength stays fixed at 100%. Retain the unenhanced frame
-	// only for this Process call; it must never survive a seek/source change.
-	const bool mixAmount = m_iMaxineOperation == MAXINE_OPERATION_Upscale
-		&& m_iMaxineSourceMode != MAXINE_SOURCE_Bicubic && m_iMaxineAmount < 100;
+	// Single-pass AI VSR and Deblur-only pass AI amount directly to SDK
+	// Strength (pre-clamp residual blend), skipping the extra base-resize +
+	// ps_maxine_amount shader pass. Multi-pass chains and older SDKs fall back
+	// to the shader blend so AI amount still blends the complete pipeline.
+	const bool amountApplies = (m_iMaxineOperation == MAXINE_OPERATION_Upscale
+			&& m_iMaxineSourceMode != MAXINE_SOURCE_Bicubic)
+		|| m_iMaxineOperation == MAXINE_OPERATION_Deblur;
+	const bool mixAmount = amountApplies && m_iMaxineAmount < 100;
 	Tex2D_t original;
-	if (mixAmount) original = *pInputTexture;
+	if (mixAmount && allowShaderAmountFallback) original = *pInputTexture;
 	const CRect originalRect = srcRect;
 
 	const CRect inputRect(0, 0, sourceSize.cx, sourceSize.cy);
@@ -4202,8 +4258,8 @@ bool CDX11VideoProcessor::ApplyMaxine(Tex2D_t*& pInputTexture, CRect& srcRect, c
 
 	Tex2D_t* pMaxineResult = pInputTexture;
 	if (!directInput) {
-		const HRESULT inputCreateHr = m_TexMaxineInput.CheckCreate(m_pDevice,
-			maxineFormat, sourceSize.cx, sourceSize.cy, Tex2D_DefaultShaderRTarget);
+		const HRESULT inputCreateHr = m_TexMaxineInput.CheckCreateSharedOrDefault(m_pDevice,
+			maxineFormat, sourceSize.cx, sourceSize.cy);
 		if (FAILED(inputCreateHr)) {
 			m_strMaxineVSRStatus = L"Could not create the Maxine input texture";
 			return false;
@@ -4225,7 +4281,9 @@ bool CDX11VideoProcessor::ApplyMaxine(Tex2D_t*& pInputTexture, CRect& srcRect, c
 	CSize currentSize = sourceSize;
 	bool passesOk = true;
 	bool ranPass = false;
+	bool nativeStrengthUsed = false;
 	const MpcvrRifeCudaOutput* pendingCudaInput = cudaInput;
+	std::shared_ptr<const void> pendingCudaKeepAlive = std::move(cudaInputKeepAlive);
 	int activePassCount = 0;
 	if (m_iMaxineOperation == MAXINE_OPERATION_Upscale) {
 		activePassCount += upscaleNeeded ? 1 : 0;
@@ -4235,6 +4293,7 @@ bool CDX11VideoProcessor::ApplyMaxine(Tex2D_t*& pInputTexture, CRect& srcRect, c
 		activePassCount = 1;
 	}
 	const bool releaseD3DImagesAfterRun = activePassCount > 1;
+	const bool singlePassNativeStrengthEligible = activePassCount == 1 && amountApplies;
 	const bool throttleMaxineForRife = m_pFrameInterpolationTexture != nullptr
 		&& m_pFilter->m_Sets.iRifeMode != RIFE_MODE_Disabled;
 	const bool waitForMaxineD3DInput = MaxinePlaybackInputWait
@@ -4290,16 +4349,20 @@ bool CDX11VideoProcessor::ApplyMaxine(Tex2D_t*& pInputTexture, CRect& srcRect, c
 			break;
 		}
 
-		const HRESULT createHr = pOutput->CheckCreate(m_pDevice, maxineFormat,
-			outputSize.cx, outputSize.cy, Tex2D_DefaultShaderRTarget);
+		const HRESULT createHr = pOutput->CheckCreateSharedOrDefault(m_pDevice, maxineFormat,
+			outputSize.cx, outputSize.cy);
 		if (FAILED(createHr)) {
 			m_strMaxineVSRStatus = std::format(L"Could not create the Maxine {} texture", passName);
 			return false;
 		}
+		const bool passUsesNativeStrength = singlePassNativeStrengthEligible
+			&& ((pass == MaxinePass::Upscale && m_iMaxineSourceMode != MAXINE_SOURCE_Bicubic)
+				|| (pass == MaxinePass::Deblur && m_iMaxineOperation == MAXINE_OPERATION_Deblur));
+		const int passStrength = passUsesNativeStrength ? m_iMaxineAmount : m_iMaxineStrength;
 		if (!pEffect->Process(m_pDeviceContext, pMaxineResult->pTexture,
 				pOutput->pTexture, mode, m_iMaxineGPU, releaseD3DImagesAfterRun,
 				throttleMaxineForRife, waitForMaxineD3DInput, pendingCudaInput,
-				pass == MaxinePass::Upscale ? m_iMaxineStrength : 100)) {
+				passStrength, pendingCudaInput ? std::move(pendingCudaKeepAlive) : std::shared_ptr<const void>{})) {
 			if (pEffect->IsModelLoading()) {
 				m_strMaxineVSRStatus = pEffect->GetStatus();
 				return false;
@@ -4310,8 +4373,12 @@ bool CDX11VideoProcessor::ApplyMaxine(Tex2D_t*& pInputTexture, CRect& srcRect, c
 			return false;
 		}
 
+		if (passUsesNativeStrength && pEffect->IsNativeStrengthActive()) {
+			nativeStrengthUsed = true;
+		}
 		pMaxineResult = pOutput;
 		pendingCudaInput = nullptr;
+		pendingCudaKeepAlive.reset();
 		currentSize = outputSize;
 		ranPass = true;
 		AppendPassName(passName);
@@ -4336,10 +4403,23 @@ bool CDX11VideoProcessor::ApplyMaxine(Tex2D_t*& pInputTexture, CRect& srcRect, c
 
 	if (passesOk && ranPass) {
 		if (mixAmount) {
-			m_MaxineAmountSource = original;
-			m_MaxineAmountSourceRect = originalRect;
-			m_MaxineAmountExpectedTexture = pMaxineResult->pTexture;
-			m_bMaxineAmountPending = true;
+			if (nativeStrengthUsed) {
+				m_bMaxineNativeStrengthUsed = true;
+				m_TexMaxineAmountEnhanced.Release();
+				m_TexMaxineAmountBaseline.Release();
+				m_TexMaxineAmountVPBaseline.Release();
+			} else if (!allowShaderAmountFallback || !original.pShaderResource) {
+				// Native strength was unexpectedly rejected while no D3D baseline
+				// was exported yet; return false so the caller exports and retries.
+				return false;
+			} else {
+				m_MaxineAmountSource = original;
+				m_MaxineAmountSourceRect = originalRect;
+				m_MaxineAmountExpectedTexture = pMaxineResult->pTexture;
+				m_bMaxineAmountPending = true;
+			}
+		} else if (nativeStrengthUsed) {
+			m_bMaxineNativeStrengthUsed = true;
 		}
 		pInputTexture = pMaxineResult;
 		srcRect.SetRect(0, 0, currentSize.cx, currentSize.cy);
@@ -4356,7 +4436,10 @@ bool CDX11VideoProcessor::ApplyMaxine(Tex2D_t*& pInputTexture, CRect& srcRect, c
 	UNREFERENCED_PARAMETER(sourceSize);
 	UNREFERENCED_PARAMETER(targetSize);
 	UNREFERENCED_PARAMETER(upscaleNeeded);
+	UNREFERENCED_PARAMETER(forceInputStaging);
 	UNREFERENCED_PARAMETER(cudaInput);
+	UNREFERENCED_PARAMETER(cudaInputKeepAlive);
+	UNREFERENCED_PARAMETER(allowShaderAmountFallback);
 	return false;
 #endif
 }
@@ -4385,6 +4468,9 @@ void CDX11VideoProcessor::UpdateTexures()
 	m_MaxineVSRInputSize = CSize(0, 0);
 	m_MaxineVSRSize = CSize(0, 0);
 	m_iMaxineResolvedMode = -1;
+	m_bMaxineOversampleClamped = false;
+	m_bMaxineOversampleGuarded = false;
+	m_bMaxineNativeStrengthUsed = false;
 	m_strMaxinePipeline.clear();
 	m_strMaxineRuntimeInfo.clear();
 	m_TexMaxineInput.Release();
@@ -5030,6 +5116,8 @@ HRESULT CDX11VideoProcessor::Process(ID3D11Texture2D* pRenderTarget, const CRect
 			m_MaxineVSRSize = m_RifePreparedMaxineSize;
 			m_iMaxineResolvedMode = m_RifePreparedMaxineMode;
 			m_bMaxineOversampleClamped = m_RifePreparedMaxineOversampleClamped;
+			m_bMaxineOversampleGuarded = m_RifePreparedMaxineOversampleGuarded;
+			m_bMaxineNativeStrengthUsed = m_RifePreparedMaxineNativeStrengthUsed;
 			m_strMaxinePipeline = m_RifePreparedMaxinePipeline;
 			m_strMaxineVSRStatus = m_RifePreparedMaxineStatus;
 			return ResizeRifePresentation(m_TexRifePreparedMaxine, pRenderTarget,
@@ -5053,11 +5141,14 @@ HRESULT CDX11VideoProcessor::Process(ID3D11Texture2D* pRenderTarget, const CRect
 		bool enhanced = false;
 		const bool canUseMaxine = GetMaxineVSRTargetSizeForInput(dstRect, contentRect.Size(), true,
 			maxineTargetSize, maxineUpscaleNeeded);
+		const bool useNativeStrength = canUseMaxine && CanUseNativeMaxineStrength(maxineUpscaleNeeded);
 		bool cudaExported = false;
-		// Partial blending also needs the original image in D3D. At zero or
-		// when Maxine is ineligible, the fallback below performs the sole export.
-		if (cudaOutput && canUseMaxine && m_iMaxineOperation == MAXINE_OPERATION_Upscale
-				&& m_iMaxineSourceMode != MAXINE_SOURCE_Bicubic && m_iMaxineAmount < 100) {
+		// Partial shader blending needs the original image in D3D. Skip this export
+		// when native SDK Strength handles AI amount directly inside Maxine.
+		if (cudaOutput && canUseMaxine && !useNativeStrength
+				&& ((m_iMaxineOperation == MAXINE_OPERATION_Upscale && m_iMaxineSourceMode != MAXINE_SOURCE_Bicubic)
+					|| m_iMaxineOperation == MAXINE_OPERATION_Deblur)
+				&& m_iMaxineAmount < 100) {
 			if (!cudaOutput->Export(m_pFrameInterpolationTexture)) return E_FAIL;
 			cudaExported = true;
 		}
@@ -5066,7 +5157,10 @@ HRESULT CDX11VideoProcessor::Process(ID3D11Texture2D* pRenderTarget, const CRect
 			// inference calls. NvCV cannot register the same resource independently,
 			// so always stage RIFE-owned presentation textures before Maxine interop.
 			enhanced = ApplyMaxine(pInputTexture, inputRect, contentRect.Size(),
-				maxineTargetSize, maxineUpscaleNeeded, true, cudaOutput ? &cudaOutput->GetImage() : nullptr);
+				maxineTargetSize, maxineUpscaleNeeded, true,
+				cudaOutput ? &cudaOutput->GetImage() : nullptr,
+				cudaOutput,
+				!cudaOutput || cudaExported);
 		}
 		// A setting/size/GPU/runtime change may reject the optional handoff.
 		// Export the complete padded image before any shader samples the surface.
@@ -5133,8 +5227,10 @@ HRESULT CDX11VideoProcessor::Process(ID3D11Texture2D* pRenderTarget, const CRect
 
 	bool amountVpBaselinePrepared = false;
     if (m_D3D11VP.IsReady()) {
-        if (canUseMaxineVSR && m_bVPScaling && m_iMaxineOperation == MAXINE_OPERATION_Upscale
-                && m_iMaxineSourceMode != MAXINE_SOURCE_Bicubic && m_iMaxineAmount < 100) {
+        if (canUseMaxineVSR && m_bVPScaling && !CanUseNativeMaxineStrength(maxineUpscaleNeeded)
+                && ((m_iMaxineOperation == MAXINE_OPERATION_Upscale && m_iMaxineSourceMode != MAXINE_SOURCE_Bicubic)
+                    || m_iMaxineOperation == MAXINE_OPERATION_Deblur)
+                && m_iMaxineAmount < 100) {
             // Same source/field and configured VP rotation as normal resizing.
             // This precedes the temporary identity rotation used for Maxine.
             hr = m_TexMaxineAmountVPBaseline.CheckCreate(m_pDevice, m_D3D11OutputFmt,
@@ -6482,9 +6578,10 @@ HRESULT CDX11VideoProcessor::DrawStats(ID3D11Texture2D* pRenderTarget)
 		if (ranVSR) {
 			str += std::format(L", {}", MaxineModeToString(m_iMaxineResolvedMode));
 		}
-		if (m_iMaxineOperation == MAXINE_OPERATION_Upscale
-				&& m_iMaxineSourceMode != MAXINE_SOURCE_Bicubic) {
-			str += std::format(L", AI amount {}%", m_iMaxineAmount);
+		if ((m_iMaxineOperation == MAXINE_OPERATION_Upscale && m_iMaxineSourceMode != MAXINE_SOURCE_Bicubic)
+				|| m_iMaxineOperation == MAXINE_OPERATION_Deblur) {
+			str += std::format(L", AI amount {}%{}", m_iMaxineAmount,
+				m_iMaxineAmount < 100 ? (m_bMaxineNativeStrengthUsed ? L" (SDK)" : L" (shader)") : L"");
 		}
 		if (m_pFilter->m_Sets.bDetailedStats) {
 			str += std::format(L"\nMaxine pipe  : {} ({:.2f} ms total, VSR {:.2f}, DN {:.2f}, DB {:.2f})",
@@ -6501,6 +6598,9 @@ HRESULT CDX11VideoProcessor::DrawStats(ID3D11Texture2D* pRenderTarget)
 				MaxineFilterToString(m_iMaxineDeblur), gpuLabel);
 			if (m_iMaxineScale == MAXINE_SCALE_MatchOutput) {
 				str += std::format(L", output oversampling {}", MaxineOversampleToString(m_iMaxineOversample));
+				if (m_bMaxineOversampleGuarded) {
+					str.append(L" (suppressed for High-Bitrate Ultra on 8 GB Turing)");
+				}
 				if (m_bMaxineOversampleClamped) {
 					str.append(L" (clamped to 4x source limit)");
 				}
@@ -6517,7 +6617,8 @@ HRESULT CDX11VideoProcessor::DrawStats(ID3D11Texture2D* pRenderTarget)
 					MaxineFilterToString(m_iMaxineDenoise), MaxineFilterToString(m_iMaxineDeblur));
 			}
 			if (m_iMaxineOversample != MAXINE_OVERSAMPLE_Off && m_iMaxineScale == MAXINE_SCALE_MatchOutput) {
-				str += std::format(L"\nMaxine sample : {}{}", MaxineOversampleToString(m_iMaxineOversample),
+				str += std::format(L"\nMaxine sample : {}{}{}", MaxineOversampleToString(m_iMaxineOversample),
+					m_bMaxineOversampleGuarded ? L" (suppressed for High-Bitrate Ultra on 8 GB Turing)" : L"",
 					m_bMaxineOversampleClamped ? L" (clamped to 4x source limit)" : L"");
 			}
 		}

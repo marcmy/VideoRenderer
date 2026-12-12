@@ -93,6 +93,46 @@ int main()
 	assert((ResolveMaxineMatchOutputBaseSize(
 		{720, 1280}, {608, 1080}, {}, true) == MaxineSpatialSize{608, 1080}));
 
+	// Native 1:1 enhancement support: Standard (1-4) and High-Bitrate (16-19) only.
+	assert(!MaxineModeSupportsSameSize(0));
+	assert(MaxineModeSupportsSameSize(1));
+	assert(MaxineModeSupportsSameSize(3));
+	assert(MaxineModeSupportsSameSize(4));
+	assert(!MaxineModeSupportsSameSize(14));
+	assert(!MaxineModeSupportsSameSize(15));
+	assert(MaxineModeSupportsSameSize(16));
+	assert(MaxineModeSupportsSameSize(17));
+	assert(MaxineModeSupportsSameSize(18));
+	assert(MaxineModeSupportsSameSize(19));
+	assert(!MaxineModeSupportsSameSize(21));
+	assert(!MaxineModeSupportsSameSize(23));
+
+	// Native SDK Strength support: Standard (1-4), Deblur (12-15), High-Bitrate (16-19), Streaming (21/23).
+	assert(!MaxineModeSupportsNativeStrength(0));
+	assert(MaxineModeSupportsNativeStrength(3));
+	assert(MaxineModeSupportsNativeStrength(4));
+	assert(!MaxineModeSupportsNativeStrength(8));
+	assert(!MaxineModeSupportsNativeStrength(11));
+	assert(MaxineModeSupportsNativeStrength(12));
+	assert(MaxineModeSupportsNativeStrength(14));
+	assert(MaxineModeSupportsNativeStrength(15));
+	assert(MaxineModeSupportsNativeStrength(17));
+	assert(MaxineModeSupportsNativeStrength(18));
+	assert(MaxineModeSupportsNativeStrength(19));
+	assert(MaxineModeSupportsNativeStrength(21));
+	assert(MaxineModeSupportsNativeStrength(23));
+
+	// Mode 19 (High-Bitrate Ultra) oversampling guard on 8 GB Turing GPUs.
+	constexpr uint64_t GiB = 1024ull * 1024ull * 1024ull;
+	assert(ShouldGuardMaxineM19Oversample(19, 150, {1920, 1080}, 75, 8ull * GiB));
+	assert(ShouldGuardMaxineM19Oversample(19, 133, {1920, 1080}, 75, 8ull * GiB));
+	assert(!ShouldGuardMaxineM19Oversample(19, 100, {1920, 1080}, 75, 8ull * GiB));
+	assert(!ShouldGuardMaxineM19Oversample(18, 150, {1920, 1080}, 75, 8ull * GiB));
+	assert(!ShouldGuardMaxineM19Oversample(4, 150, {1920, 1080}, 75, 8ull * GiB));
+	assert(!ShouldGuardMaxineM19Oversample(19, 150, {1280, 720}, 75, 8ull * GiB)); // 720p * 1.5x = 1080p <= FullHD
+	assert(!ShouldGuardMaxineM19Oversample(19, 150, {1920, 1080}, 86, 8ull * GiB)); // Ampere not guarded
+	assert(!ShouldGuardMaxineM19Oversample(19, 150, {1920, 1080}, 75, 11ull * GiB)); // 2080 Ti (11 GB) not guarded
+
 	std::cout << "All Maxine spatial policy tests passed\n";
 	return 0;
 }

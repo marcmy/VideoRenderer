@@ -55,15 +55,32 @@ public:
     UINT m_srcAspectRatioX=180, m_srcAspectRatioY=311;
     int m_iRotation=0;
     int m_iMaxineOperation=MAXINE_OPERATION_Upscale;
-    int m_iMaxineSourceMode=MAXINE_SOURCE_Standard, m_iMaxineAmount=100;
+    int m_iMaxineSourceMode=MAXINE_SOURCE_Standard, m_iMaxineQuality=MAXINE_QUALITY_High, m_iMaxineAmount=100;
     int m_iMaxineSourceLimit=SUPERRES_1440p;
     int m_iMaxineDenoise=MAXINE_FILTER_Off, m_iMaxineDeblur=MAXINE_FILTER_Off;
     int m_iMaxineScale=MAXINE_SCALE_MatchOutput, m_iMaxineOversample=MAXINE_OVERSAMPLE_Off;
+    int m_iMaxineGPU=-1, m_iMaxineAutoBitrate=20;
+    uint32_t m_dwSourceBitRate=0;
     UINT m_VendorId=PCIV_NVIDIA;
-    bool m_bMaxineOversampleClamped=false, m_bVPUseRTXVideoHDR=false;
+    bool m_bMaxineOversampleClamped=false, m_bMaxineOversampleGuarded=false, m_bVPUseRTXVideoHDR=false;
+    int m_TestGpuCC=86;
+    uint64_t m_TestGpuVramBytes=12ull*1024ull*1024ull*1024ull;
     CSize m_DisplaySize{1920,1080};
     std::wstring m_strMaxineVSRStatus;
     bool SourceIsHDR() const { return false; }
+    unsigned ResolveMaxineUpscaleMode() const {
+        const unsigned q=static_cast<unsigned>(std::clamp(m_iMaxineQuality,
+            static_cast<int>(MAXINE_QUALITY_Low), static_cast<int>(MAXINE_QUALITY_Ultra)));
+        if (m_iMaxineSourceMode==MAXINE_SOURCE_Bicubic) return 0u;
+        if (m_iMaxineSourceMode==MAXINE_SOURCE_HighBitrate) return 15u+q;
+        if (m_iMaxineSourceMode==MAXINE_SOURCE_Auto && m_dwSourceBitRate>0
+                && static_cast<unsigned long long>(m_dwSourceBitRate)
+                    >= static_cast<unsigned long long>(m_iMaxineAutoBitrate)*1000000ull) return 15u+q;
+        return q;
+    }
+    void GetMaxineGpuCapability(int& cc, uint64_t& vram) const {
+        cc=m_TestGpuCC; vram=m_TestGpuVramBytes;
+    }
     CSize GetRifeSourceContentSize() const {
         const auto size=ResolveRifeContentSize(m_srcRectWidth,m_srcRectHeight,
             m_srcAnamorphic,m_srcAspectRatioX,m_srcAspectRatioY,m_iRotation);
@@ -144,13 +161,20 @@ int main() {
                 const auto working=ResolveRifeWorkingSize({1080,1920},{608,1080},
                     RIFE_RESOLUTION_Display,720);
                 require(working==RifeSpatialSize{608,1080}, "Display-fit RIFE geometry truncates a half pixel");
+                // Standard/High-Bitrate AI modes now run natively at 1:1 without enlarging.
+                require(renderer.GetMaxineVSRTargetSizeForInput({608,1080},
+                    {static_cast<int>(working.width),static_cast<int>(working.height)},true,target,up)
+                    && up && target==CSize{608,1080},
+                    "Equal-size AI VSR must run at native 1:1 without enlarging"); ++cases;
+                // Bicubic (mode 0) has no AI effect at 1:1 and still bypasses when cleanup is off.
+                renderer.m_iMaxineSourceMode=MAXINE_SOURCE_Bicubic;
                 require(!renderer.GetMaxineVSRTargetSizeForInput({608,1080},
                     {static_cast<int>(working.width),static_cast<int>(working.height)},true,target,up) && !up,
-                    "Equal-size RIFE output must bypass VSR when cleanup is off"); ++cases;
+                    "Equal-size Bicubic output must bypass VSR when cleanup is off"); ++cases;
                 renderer.m_iMaxineDenoise=MAXINE_FILTER_Low;
                 require(renderer.GetMaxineVSRTargetSizeForInput({608,1080},
                     {608,1080},true,target,up) && !up && target==CSize{608,1080},
-                    "Equal-size RIFE output must preserve selected cleanup passes"); ++cases;
+                    "Equal-size Bicubic output must preserve selected cleanup passes"); ++cases;
             }
         }
         // Explicit scale is intentionally relative to the actual Maxine input.
@@ -166,6 +190,43 @@ int main() {
         renderer.m_iMaxineAmount=0;
         require(!renderer.GetMaxineVSRTargetSize({630,1080},target,up),
                 "Zero AI amount must bypass Maxine"); ++cases;
+        // Deblur-only with AI amount 0 also bypasses Maxine.
+        {
+            CDX11VideoProcessor deblur;
+            deblur.m_iMaxineOperation=MAXINE_OPERATION_Deblur;
+            deblur.m_iMaxineDeblur=MAXINE_FILTER_Ultra;
+            deblur.m_iMaxineAmount=0;
+            require(!deblur.GetMaxineVSRTargetSize({1920,1080},target,up),
+                    "Zero AI amount must bypass Deblur-only"); ++cases;
+            deblur.m_iMaxineAmount=50;
+            require(deblur.GetMaxineVSRTargetSize({1920,1080},target,up) && target==CSize{720,480},
+                    "Non-zero AI amount must keep Deblur-only eligible"); ++cases;
+        }
+        // Native 1080p -> 1080p works for MatchOutput and explicit 1x scale.
+        {
+            CDX11VideoProcessor fhd;
+            fhd.m_srcRectWidth=1920; fhd.m_srcRectHeight=1080; fhd.m_srcAnamorphic=false;
+            fhd.m_iMaxineSourceMode=MAXINE_SOURCE_HighBitrate;
+            fhd.m_iMaxineQuality=MAXINE_QUALITY_High;
+            require(fhd.GetMaxineVSRTargetSize({1920,1080},target,up) && up && target==CSize{1920,1080},
+                    "Native 1080p High-Bitrate High must be eligible at 1:1"); ++cases;
+            fhd.m_iMaxineScale=MAXINE_SCALE_1X;
+            require(fhd.GetMaxineVSRTargetSize({2560,1440},target,up) && up && target==CSize{1920,1080},
+                    "Explicit 1x scale must target native 1080p"); ++cases;
+            // M19 oversampling guard on 8 GB Turing (CC 75, 8 GiB): suppresses 1.5x -> 1620p back to 1080p.
+            fhd.m_iMaxineScale=MAXINE_SCALE_MatchOutput;
+            fhd.m_iMaxineQuality=MAXINE_QUALITY_Ultra; // mode 19
+            fhd.m_iMaxineOversample=MAXINE_OVERSAMPLE_1_5X;
+            fhd.m_TestGpuCC=75; fhd.m_TestGpuVramBytes=8ull*1024ull*1024ull*1024ull;
+            require(fhd.GetMaxineVSRTargetSize({1920,1080},target,up) && up
+                    && target==CSize{1920,1080} && fhd.m_bMaxineOversampleGuarded,
+                    "M19 oversampling >1080p must be suppressed on 8 GB Turing"); ++cases;
+            // Non-M19 (M18) is NOT suppressed on 8 GB Turing.
+            fhd.m_iMaxineQuality=MAXINE_QUALITY_High; // mode 18
+            require(fhd.GetMaxineVSRTargetSize({1920,1080},target,up) && up
+                    && target==CSize{2880,1620} && !fhd.m_bMaxineOversampleGuarded,
+                    "M18 oversampling must not be suppressed on 8 GB Turing"); ++cases;
+        }
         std::cout << "PASS " << cases << " production Maxine target cases (CPU only)\n";
         return 0;
     } catch (const std::exception& error) {
