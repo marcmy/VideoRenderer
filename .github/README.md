@@ -107,7 +107,7 @@ Controls the main processing mode.
 
 Selects which Maxine Video Super Resolution model is used for upscaling.
 
-- **Automatic from reported source bitrate**: uses Standard below the configured bitrate threshold and High Bitrate at or above it. If the media type does not report a bitrate, Standard is used.
+- **Automatic from reported source bitrate**: uses Standard below the configured bitrate threshold and High Bitrate at or above it. If the bitrate can't be determined, Standard is used.
 - **Standard, compressed video**: intended for typical streamed, downloaded, or visibly compressed material.
 - **High bitrate / clean source**: intended for cleaner sources with fewer compression artifacts.
 - **Bicubic baseline, no AI enhancement**: uses the baseline scaler without AI enhancement. This is useful for comparison and troubleshooting.
@@ -208,7 +208,9 @@ Used only when **Source type** is Automatic.
 - valid range: **1 to 1000 Mbps**
 - default: **20 Mbps**
 
-Sources reporting a bitrate at or above the threshold use the High Bitrate model. Lower-bitrate sources use Standard. Sources that report no bitrate also use Standard.
+Sources at or above the threshold use the High Bitrate model. Lower-bitrate sources use Standard.
+
+The bitrate comes from the file's video track when it is listed there. Many MKV and TS files don't list one, so the average of the whole file, including audio, is used instead. Web streams and live sources may have no known bitrate and then use Standard. Detailed Ctrl+J statistics show the detected value.
 
 ## Main MPC Video Renderer settings relevant to Maxine
 

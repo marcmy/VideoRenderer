@@ -142,6 +142,7 @@
     <ClInclude Include="IVideoRenderer.h" />
     <ClInclude Include="MediaSampleSideData.h" />
     <ClInclude Include="NvidiaMaxineVSR.h" />
+    <ClInclude Include="SourceBitrate.h" />
     <ClInclude Include="MaxineInputStaging.h" />
     <ClInclude Include="NvidiaFrameInterpolation.h" />
     <ClInclude Include="NvidiaSceneChangeDetector.h" />

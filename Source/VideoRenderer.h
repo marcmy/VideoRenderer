@@ -128,6 +128,7 @@ private:
 	std::unique_ptr<CVideoProcessor> m_VideoProcessor;
 
 	CMediaType m_inputMT;
+	DWORD m_dwUpstreamBitRate = 0; // Encoded video rate found when the input connects; 0 = unknown.
 
 	ISubRenderCallback* m_pSubCallBack = nullptr;
 	ISubRender11Callback* m_pSub11CallBack = nullptr;

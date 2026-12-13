@@ -571,6 +571,7 @@ private:
 		const MpcvrRifeCudaOutput* cudaInput = nullptr,
 		std::shared_ptr<const void> cudaInputKeepAlive = {},
 		bool allowShaderAmountFallback = true);
+	DWORD GetSourceBitRate() const;
 	unsigned ResolveMaxineUpscaleMode() const;
 	bool CanUseNativeMaxineStrength(bool upscaleNeeded) const;
 	void GetMaxineGpuCapability(int& computeCapability, uint64_t& totalVramBytes) const;

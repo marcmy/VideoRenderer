@@ -260,6 +260,9 @@
     <ClInclude Include="NvidiaMaxineVSR.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="SourceBitrate.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="MaxineInputStaging.h">
       <Filter>Header Files</Filter>
     </ClInclude>
