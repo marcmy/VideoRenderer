@@ -1,6 +1,7 @@
 #include <cassert>
 #include <iostream>
 
+#include "../../Source/CudaImportPolicy.h"
 #include "../../Source/MaxineInteropPolicy.h"
 #include "../../Source/MaxineSpatialPolicy.h"
 #include "../../Source/MaxineRunFailure.h"
@@ -47,6 +48,16 @@ int main()
 	assert(CanUseDirectMaxineInput(true, false));
 	assert(!CanUseDirectMaxineInput(true, true));
 	assert(!CanUseDirectMaxineInput(false, false));
+
+	// Measured per height, comparing every pixel of an imported texture with the D3D11 one.
+	// 240, 352, 360 and 480 scrambled the picture; 272, 320, 416 and 448 also made CUDA fail
+	// for the rest of the process (CUDA error 700).
+	for (const uint32_t height : {0u, 144u, 240u, 272u, 320u, 352u, 360u, 416u, 448u, 480u}) {
+		assert(!IsCudaImportHeightSafe(height));
+	}
+	for (const uint32_t height : {128u, 256u, 384u, 512u, 536u, 544u, 576u, 720u, 804u, 1080u, 1440u, 1934u, 2160u, 4320u}) {
+		assert(IsCudaImportHeightSafe(height));
+	}
 
 	// Ordinary landscape playback keeps the exact aspect-fitted output size.
 	assert((ResolveMaxineMatchOutputBaseSize(
