@@ -37,6 +37,12 @@ assert "|| m_impl->cudaInputBound" not in maxine
 # 2c. Paired ExtMem input/output synchronization invariant
 assert "const bool useExtIn = !cudaInput && useExtOut && m_impl->extInput.IsValid();" in maxine
 
+# 2d. CUDA reads the wrong tiles of a short shared texture, so those are mapped instead of imported
+import_idx = maxine.index("bool TryImportSharedTexture(")
+assert import_idx < maxine.index("!IsCudaImportHeightSafe(desc.Height)", import_idx) < maxine.index("CuImportExternalMemory(", import_idx), (
+    "Maxine must reject unsafe texture heights before importing them"
+)
+
 # 3. Shared textures + fallback + native strength skip of redundant passes
 assert "Tex2D_DefaultShaderRTargetShared" in helper_h
 assert "CheckCreateSharedOrDefault(" in dx11

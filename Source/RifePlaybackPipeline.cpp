@@ -3,6 +3,7 @@
 #include "RifePlaybackPipeline.h"
 #include "RifePrecision.h"
 
+#include "CudaImportPolicy.h"
 #include "DX11VideoProcessor.h"
 #include "NvidiaMaxineVSR.h"
 #include "NvidiaSceneChangeDetector.h"
@@ -199,11 +200,13 @@ HRESULT CreateBgraTexture(ID3D11Device* device, UINT width, UINT height, ID3D11T
 }
 
 // A surface CUDA uses every frame. Shared, the runtime imports it once instead of mapping it,
-// which needs the device lock that Present holds. The fallback maps as before.
+// which needs the device lock that Present holds. The fallback maps as before, and so does a
+// height that CUDA cannot import correctly.
 HRESULT CreateInferenceSurface(ID3D11Device* device, UINT width, UINT height, ID3D11Texture2D** texture,
     DXGI_FORMAT format, bool shared)
 {
-    if (shared && SUCCEEDED(CreateBgraTexture(device, width, height, texture, format, D3D11_RESOURCE_MISC_SHARED))) {
+    if (shared && IsCudaImportHeightSafe(height) &&
+            SUCCEEDED(CreateBgraTexture(device, width, height, texture, format, D3D11_RESOURCE_MISC_SHARED))) {
         return S_OK;
     }
     return CreateBgraTexture(device, width, height, texture, format);

@@ -199,6 +199,9 @@ assert "SignalRifeCopyFence" in rife_bridge, (
 assert "D3D11_RESOURCE_MISC_SHARED" in rife_pipeline and "CreateBgraTexture(device, width, height, texture, format);" in rife_pipeline, (
     "inference surfaces are shared to import them, falling back to a plain texture when they can't be"
 )
+assert "if (shared && IsCudaImportHeightSafe(height) &&" in rife_pipeline, (
+    "the runtime imports every shared surface, so a height CUDA reads wrongly must stay unshared"
+)
 assert "class PersistentSurfaces" in rife_runtime and "cudaImportExternalMemory" in rife_runtime, (
     "shared surfaces are imported once, with no map, unmap or device lock per request"
 )

@@ -14,6 +14,7 @@
 #include "MaxineCompletionEvent.h"
 #include "MaxineRunFailure.h"
 #include "MaxineSpatialPolicy.h"
+#include "CudaImportPolicy.h"
 #include "CudaLifecycleLock.h"
 #include "ModulePinnedThread.h"
 
@@ -773,7 +774,8 @@ struct CNvidiaMaxineVSR::Impl
 		D3D11_TEXTURE2D_DESC desc = {};
 		texture->GetDesc(&desc);
 		if (!(desc.MiscFlags & D3D11_RESOURCE_MISC_SHARED)
-				|| desc.SampleDesc.Count != 1 || desc.MipLevels != 1 || desc.ArraySize != 1) {
+				|| desc.SampleDesc.Count != 1 || desc.MipLevels != 1 || desc.ArraySize != 1
+				|| !IsCudaImportHeightSafe(desc.Height)) {
 			return false;
 		}
 		NvCVImage_PixelFormat pixelFormat = NVCV_FORMAT_UNKNOWN;

@@ -17,8 +17,9 @@ if exist MaxineSpatialPolicyTest.exe del /q MaxineSpatialPolicyTest.exe
 cl /nologo /std:c++20 /EHsc /W4 /WX MaxineSpatialPolicyTest.cpp /Fe:MaxineSpatialPolicyTest.exe
 if errorlevel 1 exit /b %errorlevel%
 
+rem A failed assert exits with a negative code, which "if errorlevel 1" does not catch.
 MaxineSpatialPolicyTest.exe
-if errorlevel 1 exit /b %errorlevel%
+if %errorlevel% neq 0 exit /b 1
 
 set "FIXTURE=%~dp0..\..\_test-validation\maxine-spatial-policy"
 if not exist "%FIXTURE%" mkdir "%FIXTURE%"
@@ -27,6 +28,6 @@ if errorlevel 1 exit /b %errorlevel%
 cl /nologo /std:c++20 /EHsc /W4 /WX /D_WIN64 "%FIXTURE%\MaxineTargetTest.cpp" /Fo:"%FIXTURE%\MaxineTargetTest.obj" /Fe:"%FIXTURE%\MaxineTargetTest.exe"
 if errorlevel 1 exit /b %errorlevel%
 "%FIXTURE%\MaxineTargetTest.exe"
-if errorlevel 1 exit /b %errorlevel%
+if %errorlevel% neq 0 exit /b 1
 call py -3 test_maxine_interop_contract.py
 exit /b %errorlevel%
