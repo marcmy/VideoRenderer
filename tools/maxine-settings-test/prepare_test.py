@@ -34,12 +34,12 @@ def prepare(source, output):
         "iMaxineQuality": 3, "iMaxineScale": 0, "iMaxineOversample": 100,
         "iMaxineSourceLimit": 3, "iMaxineDenoise": 0, "iMaxineDeblur": 0,
         "iMaxinePipeline": 0, "iMaxineGPU": -1, "iMaxineAutoBitrate": 6,
-        "iMaxineAmount": 60,
+        "iMaxineAmount": 60, "iMaxineBlend": 0,
     }
     settings = "\n".join(f"int {key} = {value};" for key, value in defaults.items())
     members = "\n".join(f"int m_{key} = {value};" for key, value in defaults.items())
     edits = ",\n".join("&Settings_t::" + key for key in defaults
-                       if key not in ("iTexFormat", "iMaxineAmount"))
+                       if key not in ("iTexFormat", "iMaxineAmount", "iMaxineBlend"))
     cpp = r'''
 #include <algorithm>
 #include <cstdint>
@@ -132,6 +132,20 @@ int main() {
                             && !renderer.m_TexMaxineAmountVPBaseline.populated,
                             "Full AI amount retained obsolete blend resources");
                 }
+                ++cases;
+            }
+            for (int blend : {0,1}) {
+                CDX11VideoProcessor renderer;
+                renderer.m_D3D11VP.ready=vpReady;
+                renderer.m_iMaxineBlend=1-blend;
+                Settings_t config; config.iMaxineBlend=blend;
+                renderer.Configure(config); renderer.requireSource();
+                require(renderer.m_iMaxineBlend==blend, "Blend method not applied");
+                require(renderer.maxineUpdates==0, "Blend method rebuilt Maxine textures");
+                require(!renderer.m_RifePreparedMaxineKey.valid
+                        && !renderer.m_bMaxineAmountPending
+                        && !renderer.m_MaxineAmountSource.populated,
+                        "Blend method reused prepared or pending pixels");
                 ++cases;
             }
         }

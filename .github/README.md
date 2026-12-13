@@ -118,6 +118,15 @@ Selects the Maxine quality level: **Low**, **Medium**, **High**, or **Ultra**.
 
 Higher levels generally use more GPU resources and may produce stronger processing. **High** is the recommended starting point. Ultra is best treated as an optional quality/performance tradeoff rather than an automatic improvement for every source.
 
+### AI amount
+
+How much of Maxine's result to use, from 0 to 100%. Below 100%, the rest of the picture comes from the **mixed with** choice:
+
+- **Maxine's scaler (faster)**: Maxine mixes in its own plain upscale. This is the default.
+- **Normal resize**: the renderer mixes in its own resize, using your scaling settings. This costs an extra pass.
+
+Adding **Denoise** or **Deblur** to an upscale always uses the normal resize. With AI amount below 100%, Ctrl+J shows `(SDK)` for Maxine's scaler and `(shader)` for the normal resize.
+
 ### Output size
 
 Controls the resolution produced by the Maxine upscale pass.

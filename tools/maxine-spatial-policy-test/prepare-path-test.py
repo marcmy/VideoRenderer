@@ -22,6 +22,8 @@ def prepare(source, output):
     helpers += section(text, "static bool SourceMatchesSuperResLimit(", "const UINT dither_size")
     methods = section(text, "bool CDX11VideoProcessor::GetMaxineVSRTargetSize(",
                       "bool CDX11VideoProcessor::ApplyMaxine(")
+    methods += section(text, "bool CDX11VideoProcessor::CanUseNativeMaxineStrength(",
+                       "void CDX11VideoProcessor::GetMaxineGpuCapability(")
     cpp = r'''
 #include <algorithm>
 #include <cmath>
@@ -48,8 +50,14 @@ struct CRect {
 };
 ENUMS
 HELPERS
+struct NativeStrengthEffect {
+    bool CanUseNativeStrength(unsigned mode) const { return MaxineModeSupportsNativeStrength(mode); }
+};
 class CDX11VideoProcessor {
 public:
+    NativeStrengthEffect m_MaxineVSR, m_MaxineDeblur;
+    int m_iMaxineBlend=MAXINE_BLEND_Maxine;
+    bool CanUseNativeMaxineStrength(bool upscaleNeeded) const;
     UINT m_srcRectWidth=720, m_srcRectHeight=480;
     bool m_srcAnamorphic=true;
     UINT m_srcAspectRatioX=180, m_srcAspectRatioY=311;
@@ -201,6 +209,15 @@ int main() {
             deblur.m_iMaxineAmount=50;
             require(deblur.GetMaxineVSRTargetSize({1920,1080},target,up) && target==CSize{720,480},
                     "Non-zero AI amount must keep Deblur-only eligible"); ++cases;
+        }
+        // The blend setting decides whether Maxine applies the AI amount itself.
+        for (int operation : {MAXINE_OPERATION_Upscale, MAXINE_OPERATION_Deblur}) {
+            CDX11VideoProcessor blend;
+            blend.m_iMaxineOperation=operation;
+            if (operation==MAXINE_OPERATION_Deblur) blend.m_iMaxineDeblur=MAXINE_FILTER_High;
+            require(blend.CanUseNativeMaxineStrength(true), "Maxine must blend a single pass by default"); ++cases;
+            blend.m_iMaxineBlend=MAXINE_BLEND_Renderer;
+            require(!blend.CanUseNativeMaxineStrength(true), "Renderer blending must not use SDK strength"); ++cases;
         }
         // Native 1080p -> 1080p works for MatchOutput and explicit 1x scale.
         {

@@ -209,6 +209,25 @@ int wmain(int argc, wchar_t** argv)
         MapWindowPoints(nullptr, mainPage, reinterpret_cast<POINT*>(&rect), 2);
         assert(rect.left >= 0 && rect.top >= 0 && rect.right <= mainClient.right && rect.bottom <= mainClient.bottom);
     }
+    const HRSRC maxineResource = FindResourceW(module, MAKEINTRESOURCEW(IDD_MAXINESETTINGS), RT_DIALOG);
+    assert(maxineResource);
+    const HWND maxinePage = CreateDialogIndirectParamW(module,
+        static_cast<const DLGTEMPLATE*>(LockResource(LoadResource(module, maxineResource))), dialog,
+        [](HWND, UINT, WPARAM, LPARAM) -> INT_PTR { return FALSE; }, 0);
+    assert(maxinePage && !IsWindowVisible(maxinePage));
+    {
+        // AI amount, its unit and the blend method share one row without overlapping.
+        RECT previous = {}, scale = {};
+        for (const int id : {IDC_MAXINE_AMOUNT, IDC_STATIC_MAXINE_BLEND, IDC_MAXINE_BLEND}) {
+            RECT rect = {};
+            assert(GetWindowRect(GetDlgItem(maxinePage, id), &rect));
+            assert(previous.right <= rect.left);
+            previous = rect;
+        }
+        assert(GetWindowRect(GetDlgItem(maxinePage, IDC_MAXINE_SCALE), &scale));
+        assert(previous.right == scale.right && previous.bottom <= scale.top);
+    }
+    DestroyWindow(maxinePage);
     DestroyWindow(mainPage);
     DestroyWindow(dialog);
     FreeLibrary(module);
