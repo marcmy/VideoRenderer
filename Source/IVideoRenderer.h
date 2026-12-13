@@ -98,6 +98,13 @@ enum :int {
 	MAXINE_FILTER_COUNT
 };
 
+// What an AI amount below 100% fades towards.
+enum :int {
+	MAXINE_BLEND_Maxine = 0, // Maxine's own scaler, inside the SDK.
+	MAXINE_BLEND_Renderer,   // The renderer's normal resize, in a shader.
+	MAXINE_BLEND_COUNT
+};
+
 enum :int {
 	MAXINE_PIPELINE_UpscaleDenoiseDeblur = 0,
 	MAXINE_PIPELINE_UpscaleDeblurDenoise,
@@ -401,6 +408,7 @@ struct Settings_t {
 	bool bRifeHoldLongGaps;
 	bool bRifeHoldFastMotion;
 	int iRifeFastMotionLimit;
+	int iMaxineBlend; // MAXINE_BLEND_*; appended to preserve existing offsets.
 
 	Settings_t() {
 		SetDefault();
@@ -477,6 +485,7 @@ struct Settings_t {
 		iMaxineAutoBitrate              = MAXINE_AUTO_BITRATE_DEF;
 		iMaxineStrength                 = 100;
 		iMaxineAmount                   = 100;
+		iMaxineBlend                    = MAXINE_BLEND_Maxine;
 
 		iFrameInterpolationMode         = FRUC_MODE_Disabled;
 		iFrameInterpolationSourceLimit  = FRUC_SOURCE_LIMIT_1080p;

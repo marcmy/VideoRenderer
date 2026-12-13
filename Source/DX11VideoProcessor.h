@@ -301,6 +301,7 @@ private:
 	int m_iMaxineAutoBitrate = MAXINE_AUTO_BITRATE_DEF;
 	int m_iMaxineStrength = 100;
 	int m_iMaxineAmount = 100;
+	int m_iMaxineBlend = MAXINE_BLEND_Maxine;
 	DWORD m_dwSourceBitRate = 0;
 	bool m_bMaxineVSRUsed = false;
 	CSize m_MaxineVSRInputSize;

@@ -87,6 +87,7 @@ void CopyMaxineSettings(Settings_t& dst, const Settings_t& src)
 	dst.iMaxineAutoBitrate = src.iMaxineAutoBitrate;
 	dst.iMaxineStrength = 100;
 	dst.iMaxineAmount = src.iMaxineAmount;
+	dst.iMaxineBlend = src.iMaxineBlend;
 }
 
 bool MaxineSettingsEqual(const Settings_t& a, const Settings_t& b)
@@ -103,7 +104,8 @@ bool MaxineSettingsEqual(const Settings_t& a, const Settings_t& b)
 		&& a.iMaxineGPU == b.iMaxineGPU
 		&& a.iMaxineAutoBitrate == b.iMaxineAutoBitrate
 		&& a.iMaxineStrength == b.iMaxineStrength
-		&& a.iMaxineAmount == b.iMaxineAmount;
+		&& a.iMaxineAmount == b.iMaxineAmount
+		&& a.iMaxineBlend == b.iMaxineBlend;
 }
 
 void PopulateMaxineCombo(HWND hwnd, int id, std::initializer_list<std::pair<LPCWSTR, LONG_PTR>> items)
@@ -135,6 +137,8 @@ void EnableMaxineDialogControls(HWND hwnd)
 	const bool amountSelectable = enabled && ((upscale && sourceMode != MAXINE_SOURCE_Bicubic) || deblurOnly);
 	EnableWindow(GetDlgItem(hwnd, IDC_MAXINE_AMOUNT), amountSelectable);
 	EnableWindow(GetDlgItem(hwnd, IDC_STATIC_MAXINE_AMOUNT), amountSelectable);
+	EnableWindow(GetDlgItem(hwnd, IDC_MAXINE_BLEND), amountSelectable);
+	EnableWindow(GetDlgItem(hwnd, IDC_STATIC_MAXINE_BLEND), amountSelectable);
 	EnableWindow(GetDlgItem(hwnd, IDC_STATIC_MAXINE_OVERSAMPLE), enabled && upscale && scale == MAXINE_SCALE_MatchOutput);
 	EnableWindow(GetDlgItem(hwnd, IDC_MAXINE_OVERSAMPLE), enabled && upscale && scale == MAXINE_SCALE_MatchOutput);
 	EnableWindow(GetDlgItem(hwnd, IDC_MAXINE_SOURCE_LIMIT), enabled);
@@ -180,6 +184,7 @@ void SetMaxineDialogControls(HWND hwnd, const Settings_t& settings)
 	ComboBox_SelectByItemData(hwnd, IDC_MAXINE_GPU, settings.iMaxineGPU);
 	SetDlgItemInt(hwnd, IDC_MAXINE_AUTO_BITRATE, settings.iMaxineAutoBitrate, FALSE);
 	SetDlgItemInt(hwnd, IDC_MAXINE_AMOUNT, settings.iMaxineAmount, FALSE);
+	ComboBox_SelectByItemData(hwnd, IDC_MAXINE_BLEND, settings.iMaxineBlend);
 	EnableMaxineDialogControls(hwnd);
 }
 
@@ -196,6 +201,10 @@ void InitializeMaxineDialog(HWND hwnd, const Settings_t& settings)
 		{L"Medium", MAXINE_QUALITY_Medium},
 		{L"High", MAXINE_QUALITY_High},
 		{L"Ultra", MAXINE_QUALITY_Ultra},
+	});
+	PopulateMaxineCombo(hwnd, IDC_MAXINE_BLEND, {
+		{L"Maxine's scaler (faster)", MAXINE_BLEND_Maxine},
+		{L"Normal resize", MAXINE_BLEND_Renderer},
 	});
 	PopulateMaxineCombo(hwnd, IDC_MAXINE_SCALE, {
 		{L"Match player output", MAXINE_SCALE_MatchOutput},
@@ -277,6 +286,7 @@ bool ReadMaxineDialog(HWND hwnd, Settings_t& settings)
 		return false;
 	}
 	settings.iMaxineAmount = static_cast<int>(amount);
+	settings.iMaxineBlend = ReadCombo(IDC_MAXINE_BLEND);
 
 	if (settings.iMaxineOperation == MAXINE_OPERATION_Denoise
 			&& settings.iMaxineDenoise == MAXINE_FILTER_Off) {
@@ -298,6 +308,7 @@ constexpr SettingsTooltip kMaxineTooltips[] = {
 	{IDC_MAXINE_SOURCE_MODE, L"Which upscaling model to use. Standard suits compressed video and High bitrate suits clean sources. Automatic chooses by the reported bitrate. Bicubic has no AI, for comparison."},
 	{IDC_MAXINE_QUALITY, L"Higher levels use more of the GPU and may process more strongly. High is the recommended starting point."},
 	{IDC_MAXINE_AMOUNT, L"How much of Maxine's result to use: 0 is a normal resize and 100 is all Maxine."},
+	{IDC_MAXINE_BLEND, L"What to mix in when AI amount is below 100. Maxine's scaler is faster. Normal resize uses the renderer's own scaling settings and costs an extra pass. With Denoise or Deblur added to an upscale, Normal resize is always used."},
 	{IDC_MAXINE_SCALE, L"The size Maxine upscales to. Match player output avoids making a frame larger than the player needs."},
 	{IDC_MAXINE_OVERSAMPLE, L"Upscales above the player's output, then downsamples to fit. It can improve fine detail, but uses much more GPU and VRAM. Needs Output size set to Match player output."},
 	{IDC_MAXINE_SOURCE_LIMIT, L"Video larger than this skips Maxine, so sources that are already sharp don't cost GPU time."},

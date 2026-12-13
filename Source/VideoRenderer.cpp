@@ -73,6 +73,7 @@ void UnregisterFeatureHotkeys(const CMpcVideoRenderer* renderer);
 #define OPT_MaxineAutoBitrate               L"MaxineAutoBitrateMbps"
 #define OPT_MaxineStrength                  L"MaxineVSRStrengthPercent"
 #define OPT_MaxineAmount                    L"MaxineAIAmountPercent"
+#define OPT_MaxineBlend                     L"MaxineAIAmountBlend"
 #define OPT_FRUCMode                        L"FrameInterpolationMode"
 #define OPT_FRUCSourceLimit                 L"FrameInterpolationSourceLimit"
 #define OPT_FRUCMaxOutput                   L"FrameInterpolationMaxOutput"
@@ -329,6 +330,9 @@ CMpcVideoRenderer::CMpcVideoRenderer(LPUNKNOWN pUnk, HRESULT* phr)
 
 		if (ERROR_SUCCESS == key.QueryDWORDValue(OPT_MaxineAmount, dw)) {
 			m_Sets.iMaxineAmount = discard<int>(dw, 100, 0, 100);
+		}
+		if (ERROR_SUCCESS == key.QueryDWORDValue(OPT_MaxineBlend, dw)) {
+			m_Sets.iMaxineBlend = discard<int>(dw, MAXINE_BLEND_Maxine, 0, MAXINE_BLEND_COUNT - 1);
 		}
 
 		if (!hasMaxineOperation && ERROR_SUCCESS == key.QueryDWORDValue(OPT_MaxineVideoSuperResolution, dw)) {
@@ -2017,6 +2021,7 @@ STDMETHODIMP CMpcVideoRenderer::SaveSettingsLegacy()
 		key.SetDWORDValue(OPT_MaxineAutoBitrate,               m_Sets.iMaxineAutoBitrate);
 		key.SetDWORDValue(OPT_MaxineStrength,                  m_Sets.iMaxineStrength);
 		key.SetDWORDValue(OPT_MaxineAmount,                    m_Sets.iMaxineAmount);
+		key.SetDWORDValue(OPT_MaxineBlend,                     m_Sets.iMaxineBlend);
 
 		key.SetDWORDValue(OPT_FRUCMode,                        m_Sets.iFrameInterpolationMode);
 		key.SetDWORDValue(OPT_FRUCSourceLimit,                 m_Sets.iFrameInterpolationSourceLimit);

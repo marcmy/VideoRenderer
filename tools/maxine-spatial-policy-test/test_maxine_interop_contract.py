@@ -53,5 +53,14 @@ assert "CanUseNativeMaxineStrength(" in dx11
 assert "!useNativeStrength" in dx11, "RIFE CUDA export must be skipped when native SDK Strength handles AI amount"
 assert "!CanUseNativeMaxineStrength(maxineUpscaleNeeded)" in dx11, "VP baseline resize must be skipped when native SDK Strength is active"
 assert "IsNativeStrengthActive()" in dx11
+assert "singlePassNativeStrengthEligible = activePassCount == 1 && amountApplies\n\t\t&& m_iMaxineBlend == MAXINE_BLEND_Maxine;" in dx11, (
+    "The renderer blend needs Maxine's full-strength result, or AI amount is applied twice"
+)
+settings_source = (repo / "Source" / "VideoRenderer.cpp").read_text(encoding="utf-8")
+assert settings_source.count("OPT_MaxineBlend") == 3, "The blend method must be defined, loaded and saved"
+page = (repo / "Source" / "PropPage.cpp").read_text(encoding="utf-8")
+for use in ("dst.iMaxineBlend = src.iMaxineBlend;", "a.iMaxineBlend == b.iMaxineBlend",
+            "settings.iMaxineBlend = ReadCombo(IDC_MAXINE_BLEND);"):
+    assert use in page, f"The settings dialog must handle the blend method: {use}"
 
 print("Maxine interop, native 1:1, M19 guard, and SDK Strength source contracts passed")

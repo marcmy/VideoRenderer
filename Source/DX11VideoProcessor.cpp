@@ -531,6 +531,7 @@ CDX11VideoProcessor::CDX11VideoProcessor(CMpcVideoRenderer* pFilter, const Setti
 	m_iMaxineAutoBitrate   = config.iMaxineAutoBitrate;
 	m_iMaxineStrength     = 100;
 	m_iMaxineAmount       = std::clamp(config.iMaxineAmount, 0, 100);
+	m_iMaxineBlend        = config.iMaxineBlend;
 	m_iFrameInterpolationMode = config.iFrameInterpolationMode;
 	m_iFrameInterpolationSourceLimit = config.iFrameInterpolationSourceLimit;
 	m_iFrameInterpolationMaxOutput = config.iFrameInterpolationMaxOutput;
@@ -3994,6 +3995,9 @@ unsigned CDX11VideoProcessor::ResolveMaxineUpscaleMode() const
 bool CDX11VideoProcessor::CanUseNativeMaxineStrength(const bool upscaleNeeded) const
 {
 #ifdef _WIN64
+	if (m_iMaxineBlend == MAXINE_BLEND_Renderer) {
+		return false;
+	}
 	if (m_iMaxineOperation == MAXINE_OPERATION_Upscale) {
 		if (m_iMaxineSourceMode == MAXINE_SOURCE_Bicubic || !upscaleNeeded) {
 			return false;
@@ -4229,8 +4233,9 @@ bool CDX11VideoProcessor::ApplyMaxine(Tex2D_t*& pInputTexture, CRect& srcRect, c
 
 	// Single-pass AI VSR and Deblur-only pass AI amount directly to SDK
 	// Strength (pre-clamp residual blend), skipping the extra base-resize +
-	// ps_maxine_amount shader pass. Multi-pass chains and older SDKs fall back
-	// to the shader blend so AI amount still blends the complete pipeline.
+	// ps_maxine_amount shader pass. Multi-pass chains, older SDKs and the
+	// renderer blend setting use the shader blend, which fades the complete
+	// pipeline towards the renderer's normal resize.
 	const bool amountApplies = (m_iMaxineOperation == MAXINE_OPERATION_Upscale
 			&& m_iMaxineSourceMode != MAXINE_SOURCE_Bicubic)
 		|| m_iMaxineOperation == MAXINE_OPERATION_Deblur;
@@ -4293,7 +4298,8 @@ bool CDX11VideoProcessor::ApplyMaxine(Tex2D_t*& pInputTexture, CRect& srcRect, c
 		activePassCount = 1;
 	}
 	const bool releaseD3DImagesAfterRun = activePassCount > 1;
-	const bool singlePassNativeStrengthEligible = activePassCount == 1 && amountApplies;
+	const bool singlePassNativeStrengthEligible = activePassCount == 1 && amountApplies
+		&& m_iMaxineBlend == MAXINE_BLEND_Maxine;
 	const bool throttleMaxineForRife = m_pFrameInterpolationTexture != nullptr
 		&& m_pFilter->m_Sets.iRifeMode != RIFE_MODE_Disabled;
 	const bool waitForMaxineD3DInput = MaxinePlaybackInputWait
@@ -6007,9 +6013,10 @@ void CDX11VideoProcessor::Configure(const Settings_t& config)
 		// texture resize is required. Invalidate only optional prepared pixels.
 		m_RifePreparedMaxineKey.Clear();
 	}
-	if (config.iMaxineAmount != m_iMaxineAmount) {
+	if (config.iMaxineAmount != m_iMaxineAmount || config.iMaxineBlend != m_iMaxineBlend) {
 		const bool wasBypassed = m_iMaxineAmount == 0;
 		m_iMaxineAmount = std::clamp(config.iMaxineAmount, 0, 100);
+		m_iMaxineBlend = config.iMaxineBlend;
 		changeMaxineTextures |= wasBypassed != (m_iMaxineAmount == 0);
 		m_RifePreparedMaxineKey.Clear();
 		m_bMaxineAmountPending = false;
