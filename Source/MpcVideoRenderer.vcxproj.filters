@@ -263,6 +263,9 @@
     <ClInclude Include="SourceBitrate.h">
       <Filter>Header Files</Filter>
     </ClInclude>
+    <ClInclude Include="VideoWindowState.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
     <ClInclude Include="MaxineInputStaging.h">
       <Filter>Header Files</Filter>
     </ClInclude>
