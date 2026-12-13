@@ -58,6 +58,12 @@ assert "singlePassNativeStrengthEligible = activePassCount == 1 && amountApplies
 )
 settings_source = (repo / "Source" / "VideoRenderer.cpp").read_text(encoding="utf-8")
 assert settings_source.count("OPT_MaxineBlend") == 3, "The blend method must be defined, loaded and saved"
+pin_source = (repo / "Source" / "VideoRendererInputPin.cpp").read_text(encoding="utf-8")
+connect = pin_source.index("m_pBaseRenderer->m_dwUpstreamBitRate = FindUpstreamBitRate(pConnector);")
+assert connect < pin_source.index("return __super::ReceiveConnection(pConnector, pmt);"), (
+    "The bitrate must be known before the first media type is applied"
+)
+assert "const DWORD sourceBitRate = GetSourceBitRate();" in dx11, "Automatic must see the upstream bitrate"
 page = (repo / "Source" / "PropPage.cpp").read_text(encoding="utf-8")
 for use in ("dst.iMaxineBlend = src.iMaxineBlend;", "a.iMaxineBlend == b.iMaxineBlend",
             "settings.iMaxineBlend = ReadCombo(IDC_MAXINE_BLEND);"):

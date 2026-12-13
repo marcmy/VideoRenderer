@@ -41,6 +41,7 @@ class CRifePlaybackPipeline;
 #include <FilterInterfacesImpl.h>
 #include <SubRenderIntf.h>
 #include "SubPic/ISubPic.h"
+#include "VideoWindowState.h"
 
 const AMOVIESETUP_MEDIATYPE sudPinTypesIn[] = {
 	{&MEDIATYPE_Video, &MEDIASUBTYPE_NV12},
@@ -113,6 +114,7 @@ private:
 
 	HWND m_hWnd           = nullptr;
 	HWND m_hWndWindow     = nullptr;
+	VideoWindowState m_VideoWindowState;
 	HWND m_hWndParent     = nullptr;
 	HWND m_hWndDrain      = nullptr;
 	HWND m_hWndParentMain = nullptr;
@@ -128,6 +130,7 @@ private:
 	std::unique_ptr<CVideoProcessor> m_VideoProcessor;
 
 	CMediaType m_inputMT;
+	DWORD m_dwUpstreamBitRate = 0; // Encoded video rate found when the input connects; 0 = unknown.
 
 	ISubRenderCallback* m_pSubCallBack = nullptr;
 	ISubRender11Callback* m_pSub11CallBack = nullptr;

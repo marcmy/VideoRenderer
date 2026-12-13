@@ -1752,6 +1752,7 @@ HRESULT CMpcVideoRenderer::Init(const bool bCreateWindow/* = false*/)
 
 	if (bCreateWindow) {
 		if (m_hWndWindow) {
+			m_VideoWindowState.BeforeDestroy(m_hWndWindow);
 			::SendMessageW(m_hWndWindow, WM_CLOSE, 0, 0);
 			m_hWndWindow = nullptr;
 		}
@@ -1775,7 +1776,8 @@ HRESULT CMpcVideoRenderer::Init(const bool bCreateWindow/* = false*/)
 				0,
 				g_szClassName,
 				nullptr,
-				WS_VISIBLE | WS_CHILDWINDOW | WS_CLIPCHILDREN | WS_CLIPSIBLINGS,
+				WS_VISIBLE | WS_CHILDWINDOW | WS_CLIPCHILDREN | WS_CLIPSIBLINGS
+					| m_VideoWindowState.CreateStyle(m_bExclusiveScreen),
 				CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT,
 				m_hWndParent,
 				nullptr,

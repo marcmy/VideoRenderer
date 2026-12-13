@@ -21,6 +21,12 @@ rem A failed assert exits with a negative code, which "if errorlevel 1" does not
 MaxineSpatialPolicyTest.exe
 if %errorlevel% neq 0 exit /b 1
 
+if exist SourceBitrateTest.exe del /q SourceBitrateTest.exe
+cl /nologo /std:c++20 /EHsc /W4 /WX /DUNICODE /D_UNICODE SourceBitrateTest.cpp /Fe:SourceBitrateTest.exe /link strmiids.lib ole32.lib
+if errorlevel 1 exit /b %errorlevel%
+SourceBitrateTest.exe
+if %errorlevel% neq 0 exit /b 1
+
 set "FIXTURE=%~dp0..\..\_test-validation\maxine-spatial-policy"
 if not exist "%FIXTURE%" mkdir "%FIXTURE%"
 call py -3 prepare-path-test.py --output "%FIXTURE%\MaxineTargetTest.cpp"

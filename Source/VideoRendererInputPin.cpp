@@ -23,6 +23,7 @@
 #include "VideoRenderer.h"
 #include "VideoRendererInputPin.h"
 #include "CustomAllocator.h"
+#include "SourceBitrate.h"
 
 //
 // CVideoRendererInputPin
@@ -135,6 +136,7 @@ STDMETHODIMP CVideoRendererInputPin::ReceiveConnection(IPin* pConnector, const A
 			: VFW_E_TYPE_NOT_ACCEPTED;
 	} else {
 		m_bDXVA = m_bD3D11 = false;
+		m_pBaseRenderer->m_dwUpstreamBitRate = FindUpstreamBitRate(pConnector);
 	}
 
 	return __super::ReceiveConnection(pConnector, pmt);

@@ -3964,8 +3964,14 @@ HRESULT CDX11VideoProcessor::FillBlack()
 	return hr;
 }
 
+DWORD CDX11VideoProcessor::GetSourceBitRate() const
+{
+	return m_dwSourceBitRate ? m_dwSourceBitRate : m_pFilter->m_dwUpstreamBitRate;
+}
+
 unsigned CDX11VideoProcessor::ResolveMaxineUpscaleMode() const
 {
+	const DWORD sourceBitRate = GetSourceBitRate();
 	const unsigned quality = static_cast<unsigned>(std::clamp(m_iMaxineQuality,
 		static_cast<int>(MAXINE_QUALITY_Low), static_cast<int>(MAXINE_QUALITY_Ultra)));
 
@@ -3981,8 +3987,8 @@ unsigned CDX11VideoProcessor::ResolveMaxineUpscaleMode() const
 		}
 		return quality;
 	case MAXINE_SOURCE_Auto:
-		if (m_dwSourceBitRate > 0
-				&& static_cast<unsigned long long>(m_dwSourceBitRate)
+		if (sourceBitRate > 0
+				&& static_cast<unsigned long long>(sourceBitRate)
 					>= static_cast<unsigned long long>(m_iMaxineAutoBitrate) * 1000000ull) {
 			return 15u + quality;
 		}
@@ -6612,8 +6618,10 @@ HRESULT CDX11VideoProcessor::DrawStats(ID3D11Texture2D* pRenderTarget)
 					str.append(L" (clamped to 4x source limit)");
 				}
 			}
-			if (m_dwSourceBitRate) {
-				str += std::format(L", source {:.1f} Mbps", m_dwSourceBitRate / 1000000.0);
+			if (const DWORD sourceBitRate = GetSourceBitRate()) {
+				str += std::format(L", source {:.1f} Mbps", sourceBitRate / 1000000.0);
+			} else if (m_iMaxineSourceMode == MAXINE_SOURCE_Auto) {
+				str.append(L", source bitrate unknown");
 			}
 			if (!m_strMaxineRuntimeInfo.empty()) {
 				str += std::format(L"\nMaxine runtime: {}", m_strMaxineRuntimeInfo);
