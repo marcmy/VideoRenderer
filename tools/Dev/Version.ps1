@@ -49,7 +49,9 @@ if ((Test-Path -LiteralPath $upstreamPinPath) -and -not $PSBoundParameters.Conta
     if ($LASTEXITCODE -eq 0) {
         $candidate=Read-Git @('merge-base','HEAD','upstream/master')
         & git -C $RepoRoot merge-base --is-ancestor $upstreamCommit $candidate
-        if ($LASTEXITCODE -eq 0 -and $candidate -ne $upstreamCommit) { throw 'New upstream source is merged but not recorded. Update upstream.version.json in the integration commit.' }
+        # GitHub's manual fork sync merges source without updating the pin.
+        # Advance only to a descendant of the recorded pin already reachable from HEAD.
+        if ($LASTEXITCODE -eq 0 -and $candidate -ne $upstreamCommit) { $upstreamCommit=$candidate }
     }
 } else { $upstreamCommit = Read-Git @('merge-base','HEAD',$UpstreamRef) }
 $upstreamRevision = [int](Read-Git @('rev-list','--count',$upstreamCommit))
