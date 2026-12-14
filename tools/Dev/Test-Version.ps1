@@ -51,6 +51,32 @@ try {
     Invoke-FixtureGit @('commit','-m','record merged upstream identity')
     $pinned=& $script -RepoRoot $fixture -Flavor release | ConvertFrom-Json
     Check ($pinned.upstreamCommit -eq $merged.upstreamCommit -and $pinned.upstreamVersion -eq '0.10.9.2') 'Committed source pin must support builds without a remote'
+    # Simulate GitHub's manual Sync fork: a real merge, but no metadata edit.
+    Invoke-FixtureGit @('checkout','upstream-fixture')
+    Set-Content -LiteralPath (Join-Path $fixture 'upstream.cpp') -Value 'int upstream=2;'
+    Invoke-FixtureGit @('add','.')
+    Invoke-FixtureGit @('commit','-m','manual sync source')
+    $manualUpstream=(& git -C $fixture rev-parse HEAD).Trim()
+    Invoke-FixtureGit @('update-ref','refs/remotes/upstream/master',$manualUpstream)
+    Invoke-FixtureGit @('checkout','master')
+    $notMerged=& $script -RepoRoot $fixture -Flavor release | ConvertFrom-Json
+    Check ($notMerged.upstreamCommit -eq $pinned.upstreamCommit) 'Unmerged remote advance relabeled source'
+    Invoke-FixtureGit @('merge','--no-ff','--no-edit','upstream-fixture')
+    $manual=& $script -RepoRoot $fixture -Flavor release | ConvertFrom-Json
+    Check ($manual.upstreamCommit -eq $manualUpstream -and $manual.upstreamVersion -eq '0.10.9.3' -and -not $manual.dirty) 'Manual upstream sync must resolve the actual merged source without editing the pin'
+    Invoke-FixtureGit @('checkout','upstream-fixture')
+    Set-Content -LiteralPath (Join-Path $fixture 'upstream.cpp') -Value 'int upstream=3;'
+    Invoke-FixtureGit @('add','.')
+    Invoke-FixtureGit @('commit','-m','future unmerged upstream')
+    Invoke-FixtureGit @('update-ref','refs/remotes/upstream/master','HEAD')
+    Invoke-FixtureGit @('checkout','master')
+    $retry=& $script -RepoRoot $fixture -Flavor release | ConvertFrom-Json
+    Check ($retry.releaseTag -eq $manual.releaseTag -and $retry.upstreamCommit -eq $manual.upstreamCommit) 'Remote advance changed release identity on retry'
+    # A rewound upstream ref must not override an explicit committed pin.
+    Invoke-FixtureGit @('update-ref','refs/remotes/upstream/master',$base)
+    $rewound=& $script -RepoRoot $fixture -Flavor release | ConvertFrom-Json
+    Check ($rewound.upstreamCommit -eq $pinned.upstreamCommit) 'Remote rewind overrode the committed pin'
+    Invoke-FixtureGit @('update-ref','refs/remotes/upstream/master',$manualUpstream)
     Set-Content -LiteralPath (Join-Path $fixture 'source.cpp') -Value 'int source=2;'
     $dirty=& $script @contract -Flavor local | ConvertFrom-Json
     Check ($dirty.dirty -and $dirty.productVersion -ne $clean.productVersion) 'Dirty build identity missing'

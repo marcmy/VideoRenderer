@@ -14,7 +14,18 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-UPSTREAM = json.loads((ROOT / 'upstream.version.json').read_text())['commit']
+def merged_upstream():
+    pin = json.loads((ROOT / 'upstream.version.json').read_text())['commit']
+    candidate = subprocess.run(['git', '-C', str(ROOT), 'merge-base', 'HEAD', 'refs/remotes/upstream/master'], capture_output=True, text=True)
+    if candidate.returncode == 0:
+        sha = candidate.stdout.strip()
+        ancestor = subprocess.run(['git', '-C', str(ROOT), 'merge-base', '--is-ancestor', pin, sha], capture_output=True)
+        if ancestor.returncode == 0:
+            return sha
+    return pin
+
+
+UPSTREAM = merged_upstream()
 # Each pattern locates one whole upstream line; upstream may retouch qualifiers
 # (for example adding const) without invalidating the probe.
 PROBES = {
