@@ -104,6 +104,26 @@ jobs:
           "published_sha=$(git rev-parse HEAD)" >> $env:GITHUB_OUTPUT
           gh workflow run main.yml --repo marcmy/VideoRenderer --ref master
           if ($LASTEXITCODE -ne 0) { throw 'Merged source pushed, but release dispatch failed; rerun main.yml on master.' }
+      - name: Dispatch post-sync checks
+        if: steps.publish.outputs.published_sha != ''
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        with:
+          github-token: ${{ github.token }}
+          script: |
+            const workflows = [{"workflow_id":"supply-chain-audit.yml"}];
+            const results = await Promise.allSettled(workflows.map(workflow =>
+              github.rest.actions.createWorkflowDispatch({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                ref: 'master',
+                ...workflow
+              })
+            ));
+            const failed = results.flatMap((result, index) =>
+              result.status === 'rejected' ? [`${workflows[index].workflow_id}: ${result.reason}`] : []
+            );
+            if (failed.length) core.setFailed(failed.join('; '));
+
       - name: Open conflict pull request
         if: steps.merge.outputs.conflict == 'true'
         shell: bash
