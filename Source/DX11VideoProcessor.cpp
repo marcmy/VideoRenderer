@@ -4373,7 +4373,7 @@ bool CDX11VideoProcessor::ApplyMaxine(Tex2D_t*& pInputTexture, CRect& srcRect, c
 				pOutput->pTexture, mode, m_iMaxineGPU, releaseD3DImagesAfterRun,
 				throttleMaxineForRife, waitForMaxineD3DInput, pendingCudaInput,
 				passStrength, pendingCudaInput ? std::move(pendingCudaKeepAlive) : std::shared_ptr<const void>{})) {
-			if (pEffect->IsModelLoading()) {
+			if (pEffect->IsModelLoading() || pEffect->WasDeferred()) {
 				m_strMaxineVSRStatus = pEffect->GetStatus();
 				return false;
 			}

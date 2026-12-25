@@ -497,6 +497,7 @@ struct CNvidiaMaxineVSR::Impl
 	bool cudaInputAsyncUsed = false;
 	bool extMemInputUsed = false;
 	bool extMemOutputUsed = false;
+	bool frameDeferred = false;
 	CRollingTimingWindow<128> graphicsInputWaitTiming;
 	CRollingTimingWindow<128> gpuTiming;
 	unsigned gpuTimingPendingPolls = 0;
@@ -2260,6 +2261,10 @@ bool CNvidiaMaxineVSR::GenerateFrame(ID3D11Texture2D* first, ID3D11Texture2D* se
 	auto& vfg = *m_impl;
 	if (vfg.failed || !first || !second || !output || first == second || first == output || second == output
 			|| !(timestep > 0.f && timestep < 1.f)) return false;
+	// Never overlap RIFE graph capture (see Process). A skipped frame is not a
+	// failure: the pipeline shows a real frame and the effect stays usable.
+	std::shared_lock cudaFrameLock(SharedCudaLifecycleMutex(), std::try_to_lock);
+	if (!cudaFrameLock.owns_lock()) return false;
 	const auto fail = [&](const wchar_t* operation, NvCV_Status code) {
 		vfg.SetError(operation, code);
 		vfg.ResetEffect();
@@ -2381,6 +2386,7 @@ bool CNvidiaMaxineVSR::Process(
 	m_impl->cudaInputAsyncUsed = false;
 	m_impl->extMemInputUsed = false;
 	m_impl->extMemOutputUsed = false;
+	m_impl->frameDeferred = false;
 	auto Finish = [&](bool result) {
 		m_impl->lastProcessTimeMs = std::chrono::duration<double, std::milli>(
 			std::chrono::steady_clock::now() - started).count();
@@ -2418,6 +2424,18 @@ bool CNvidiaMaxineVSR::Process(
 	}
 	else if (!isSameSize) {
 		m_impl->status = L"Denoise and deblur require equal input and output sizes";
+		return Finish(false);
+	}
+
+	// RIFE startup records CUDA graphs. Any CUDA error inside NvVFX_Run makes
+	// nvngx_vsr.dll call ExitProcess(1), so a frame never overlaps it. Do not
+	// wait: the caller holds the renderer lock and startup can take seconds.
+	std::shared_lock cudaFrameLock(SharedCudaLifecycleMutex(), std::try_to_lock);
+	if (!cudaFrameLock.owns_lock()) {
+		m_impl->frameDeferred = true;
+		m_impl->status = IsModelLoading() && !m_impl->modelLoadDone.load(std::memory_order_acquire)
+			? L"Model loading in background; normal resize"
+			: L"Waiting for AI engine startup or shutdown; normal resize";
 		return Finish(false);
 	}
 
@@ -2777,6 +2795,15 @@ bool CNvidiaMaxineVSR::IsModelLoading() const noexcept
 {
 #ifdef _WIN64
 	return m_impl->modelLoadThread.joinable();
+#else
+	return false;
+#endif
+}
+
+bool CNvidiaMaxineVSR::WasDeferred() const noexcept
+{
+#ifdef _WIN64
+	return m_impl->frameDeferred;
 #else
 	return false;
 #endif

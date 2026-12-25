@@ -303,6 +303,7 @@ The Ctrl+J overlay normally explains why Maxine was bypassed. Common reasons inc
 - the current input is HDR
 - RTX Video HDR is enabled
 - the Maxine runtime could not be loaded
+- RIFE or another Maxine effect is starting up or shutting down; Maxine resumes by itself once it finishes
 - Match player output does not require enlargement and no cleanup pass is enabled
 - the requested frame would exceed a Direct3D 11 texture-size limit
 

@@ -1,3 +1,4 @@
+import re
 from pathlib import Path
 
 
@@ -75,7 +76,8 @@ assert init.index("PinLoadedModule(module)") < init.index("exports.create(&param
 # load/destroy share one process-wide CUDA lifecycle lock so they never
 # overlap across renderer instances.
 cuda_lock_header = (repo / "Source" / "CudaLifecycleLock.h").read_text(encoding="utf-8")
-assert "inline std::mutex& SharedCudaLifecycleMutex()" in cuda_lock_header
+# CudaLifecycleLockTest.cpp covers how shared frames and exclusive transitions behave.
+assert "inline CudaLifecycleMutex& SharedCudaLifecycleMutex()" in cuda_lock_header
 create = init[init.index("SharedCudaLifecycleMutex()") - 60:init.index("exports.create(&params, &handle)")]
 assert "std::lock_guard lock(SharedCudaLifecycleMutex());" in create
 assert "cancel && cancel->load(std::memory_order_acquire)" in create
@@ -107,6 +109,27 @@ assert "StartModulePinnedThread(" in destructor and "m_impl.release()" in destru
 assert destructor.index("modelLoadDone") < destructor.index("StartModulePinnedThread(")
 assert destructor.index("ReleaseD3DImages()") < destructor.index("std::try_to_lock")
 assert "SharedCudaLifecycleMutex(), std::try_to_lock" in destructor
+
+# Per-frame Maxine work must not overlap RIFE graph capture either, because
+# nvngx_vsr.dll exits the process on any CUDA error. It only tries the lock: the
+# caller holds the renderer lock, so a frame is skipped instead of waiting.
+frame_try_lock = "std::shared_lock cudaFrameLock(SharedCudaLifecycleMutex(), std::try_to_lock)"
+process = function_body(maxine, "bool CNvidiaMaxineVSR::Process(")
+assert frame_try_lock in process, "Maxine frames must try the shared CUDA lifecycle lock"
+assert process.index(frame_try_lock) < process.index("EnsureEffect(")
+assert process.index(frame_try_lock) < process.index("NvVFX_Run(")
+assert "std::lock_guard cudaLifecycleLock" not in process, "a Maxine frame must never wait for the lock"
+assert frame_try_lock in generate_frame, "Maxine generated frames must try the shared CUDA lifecycle lock"
+for cuda_call in ("CreateEffectStream(", "NvVFX_CreateEffect(", "NvVFX_Run("):
+    assert generate_frame.index(frame_try_lock) < generate_frame.index(cuda_call)
+effect_run = re.compile(r"NvVFX_Run\([\w.>-]*effect\b")
+guarded_runs = len(effect_run.findall(process)) + len(effect_run.findall(generate_frame))
+assert guarded_runs >= 2 and len(effect_run.findall(maxine)) == guarded_runs, (
+    "every NvVFX_Run call must be inside a function that holds the shared CUDA lifecycle lock"
+)
+assert "pEffect->IsModelLoading() || pEffect->WasDeferred()" in dx11_processor, (
+    "a deferred Maxine frame must be reported like a loading model, not as a failure"
+)
 
 # Fast-motion hold: decided from SVPflow1 motion before inference, and always a
 # repeat of the earlier source frame, never a scene blend.

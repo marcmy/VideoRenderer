@@ -21,6 +21,12 @@ rem A failed assert exits with a negative code, which "if errorlevel 1" does not
 MaxineSpatialPolicyTest.exe
 if %errorlevel% neq 0 exit /b 1
 
+if exist CudaLifecycleLockTest.exe del /q CudaLifecycleLockTest.exe
+cl /nologo /std:c++20 /EHsc /W4 /WX CudaLifecycleLockTest.cpp /Fe:CudaLifecycleLockTest.exe
+if errorlevel 1 exit /b %errorlevel%
+CudaLifecycleLockTest.exe
+if %errorlevel% neq 0 exit /b 1
+
 if exist SourceBitrateTest.exe del /q SourceBitrateTest.exe
 cl /nologo /std:c++20 /EHsc /W4 /WX /DUNICODE /D_UNICODE SourceBitrateTest.cpp /Fe:SourceBitrateTest.exe /link strmiids.lib ole32.lib
 if errorlevel 1 exit /b %errorlevel%

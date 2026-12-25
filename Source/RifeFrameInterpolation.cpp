@@ -337,8 +337,8 @@ bool CRifeFrameInterpolation::LoadAndCreate(
     bool cancelled = false;
     {
         // Runtime creation records CUDA graphs. Overlapping it with another
-        // runtime's destroy or Maxine's NvVFX_Load (which calls
-        // cuCtxSynchronize on the shared primary context) fails with
+        // runtime's destroy or with Maxine's NvVFX_Load or NvVFX_Run (which
+        // can synchronize the shared primary context) fails with
         // cudaError 900/901 and can make nvngx_vsr.dll call ExitProcess(1).
         std::lock_guard lock(SharedCudaLifecycleMutex());
         if (cancel && cancel->load(std::memory_order_acquire)) {

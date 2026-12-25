@@ -52,6 +52,7 @@ public:
 	bool GenerateFrame(ID3D11Texture2D* first, ID3D11Texture2D* second,
 		ID3D11Texture2D* output, float timestep);
 	bool IsModelLoading() const noexcept;
+	bool WasDeferred() const noexcept;
 	bool CanUseCudaInput() const noexcept;
 	bool CanUseNativeStrength(unsigned mode) const noexcept;
 	bool IsNativeStrengthActive() const noexcept;
