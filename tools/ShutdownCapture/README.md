@@ -12,18 +12,28 @@ that close it without any message.
 1. Double-click `Capture-PlayerCrash.cmd`. It waits for the player to start.
 2. Use the player until it crashes, for example by switching quickly through
    files with PgUp/PgDn.
-3. When the player closes, the script writes `MPCVR-crash-<time>.txt` to your
-   Desktop. Press Q in the script window to stop watching early; the player
-   keeps running.
+3. After a crash, the script writes `MPCVR-crash-<time>.txt` to your Desktop.
+   Normal exits re-arm the capture for the next player instance. Press Q to
+   cancel without a report; the player keeps running.
 
 The script attaches as a debugger that only watches: every exception goes back
 to the player exactly as if nothing were attached. While it watches, MPC-HC's
 own crash dialog does not appear, because the debugger sees the crash first.
 
 The report lists the exit code, any unhandled exception with every thread's
-call stack, up to 40 earlier first-chance faults with the faulting thread's
+call stack, up to 40 most recent first-chance faults with the faulting thread's
 stack (`-MaxFirstChance`), and recent renderer, RIFE, Maxine and TensorRT
-debug messages. Stops after 30 minutes by default (`-MaxMinutes`).
+debug messages. There is no time limit by default; `-MaxMinutes` optionally
+limits each attached session. An unhandled exception or a nonzero exit code
+(other than Ctrl+C termination) produces a report. A generic error exit is
+reported as abnormal, not as proof of an unhandled exception.
+
+For a nonzero exit code, **Ended by** names the module that asked Windows to end
+the player, followed by that thread's stack and what every other thread was doing
+at that moment. Some libraries end the whole player on an internal error instead
+of raising an exception, and this is the only trace they leave. If no player
+thread asked for it, another program most likely ended the player. **Loaded**
+lists the renderer, RIFE, Maxine and CUDA modules seen in the player.
 
 ## Shutdown capture
 

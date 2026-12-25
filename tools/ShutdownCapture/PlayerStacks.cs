@@ -40,8 +40,10 @@ public static class StackSampler
     {
         process = processHandle;
         SymSetOptions(SYMOPT_UNDNAME | SYMOPT_DEFERRED_LOADS | SYMOPT_NO_PROMPTS);
-        // An empty search path: exports only, never a symbol server.
-        if (!SymInitializeW(process, "", true)) return false;
+        // An empty search path: exports only, never a symbol server. Do not
+        // read the module list yet: that fails while a process is still
+        // starting, and callers Refresh() before they walk a stack.
+        if (!SymInitializeW(process, "", false)) return false;
         IntPtr dbghelp = LoadLibraryW("dbghelp.dll");
         functionTableAccess = GetProcAddress(dbghelp, "SymFunctionTableAccess64");
         getModuleBase = GetProcAddress(dbghelp, "SymGetModuleBase64");
@@ -78,8 +80,10 @@ public static class StackSampler
             for (int i = 0; i < 1232; i += 8) Marshal.WriteInt64(context, i, 0);
             for (int i = 0; i < 512; i += 8) Marshal.WriteInt64(frame, i, 0);
             Marshal.WriteInt32(context, 0x30, unchecked((int)CONTEXT_FULL_AMD64));
+            // A thread that is already exiting cannot be suspended, but a debug
+            // event has stopped it and its registers can still be read.
             suspended = SuspendThread(thread) != 0xFFFFFFFF;
-            if (!suspended || !GetThreadContext(thread, context)) return frames;
+            if (!GetThreadContext(thread, context)) return frames;
             ulong rip = (ulong)Marshal.ReadInt64(context, 0xF8);
             ulong rsp = (ulong)Marshal.ReadInt64(context, 0x98);
             ulong rbp = (ulong)Marshal.ReadInt64(context, 0xA0);
@@ -163,10 +167,22 @@ public sealed class CrashRecord
     public List<string> AllThreads = new List<string>();
 }
 
+// A thread that ended with a nonzero code. Ending a process stops its other
+// threads one by one, so these show what each was doing at that moment.
+public sealed class ExitedThread
+{
+    public double Seconds;
+    public uint Code;
+    public uint ThreadId;
+    public string ThreadName = "";
+    public List<string> Stack = new List<string>();
+}
+
 // Attaches to the player as a debugger without changing what it does: every
 // exception is passed back to the player unhandled. Records second-chance
 // exceptions (an unhandled crash), selected first-chance faults, renderer
-// debug messages and the exit code. Detaches without killing the player.
+// debug messages, the exit code and, for a nonzero code, which code ended the
+// process. Detaches without killing the player.
 public static class CrashWatcher
 {
     [DllImport("kernel32.dll", SetLastError = true)] static extern bool DebugActiveProcess(uint processId);
@@ -178,13 +194,90 @@ public static class CrashWatcher
     [DllImport("kernel32.dll", SetLastError = true)]
     static extern bool ReadProcessMemory(IntPtr process, IntPtr address, byte[] buffer, IntPtr size, out IntPtr read);
 
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern uint GetFinalPathNameByHandleW(IntPtr file, StringBuilder path, uint size, uint flags);
+
     const uint DBG_CONTINUE = 0x00010002, DBG_EXCEPTION_NOT_HANDLED = 0x80010001;
+    const int MaxExitedThreads = 200;
 
     public static List<CrashRecord> Records = new List<CrashRecord>();
     public static List<string> Messages = new List<string>();
     public static bool Exited;
     public static uint ExitCode;
     public static string Error = "";
+    // For a nonzero exit code: the thread that ended the process, if it was one
+    // of the player's own, and the module that asked for it.
+    public static ExitedThread EndedBy;
+    public static string EndedByModule = "";
+    public static double ExitSeconds;
+    public static List<ExitedThread> ExitedThreads = new List<ExitedThread>();
+    // Full path of each renderer, RIFE, Maxine and CUDA module seen loading.
+    public static List<string> Components = new List<string>();
+
+    static readonly string[] ComponentPrefixes = {
+        "mpcvideorenderer", "mpcvrriferuntime", "nvinfer_", "nvvfx", "nvvideoeffects", "nvngx", "nvcuda" };
+    static readonly string[] SystemModules = {
+        "ntdll.dll", "kernel32.dll", "kernelbase.dll", "ucrtbase.dll", "msvcrt.dll", "user32.dll", "win32u.dll" };
+
+    static void NoteModule(IntPtr file)
+    {
+        var path = new StringBuilder(2048);
+        uint length = GetFinalPathNameByHandleW(file, path, 2048, 0);
+        if (length == 0 || length >= 2048) return;
+        string full = path.ToString();
+        if (full.StartsWith(@"\\?\")) full = full.Substring(4);
+        string name = System.IO.Path.GetFileName(full).ToLowerInvariant();
+        foreach (string prefix in ComponentPrefixes) {
+            if (name.StartsWith(prefix) && !Components.Contains(full)) { Components.Add(full); return; }
+        }
+    }
+
+    static ExitedThread CaptureExit(uint threadId, uint code, double seconds)
+    {
+        StackSampler.Refresh();
+        return new ExitedThread {
+            Seconds = seconds, Code = code, ThreadId = threadId,
+            ThreadName = StackSampler.ThreadName(threadId), Stack = StackSampler.DescribeStack(threadId, 64)
+        };
+    }
+
+    // The innermost frames of a thread that asked Windows to end the process.
+    static bool CalledTerminate(ExitedThread thread)
+    {
+        for (int i = 0; i < thread.Stack.Count && i < 3; ++i) {
+            if (thread.Stack[i].Contains("TerminateProcess")) return true;
+        }
+        return false;
+    }
+
+    // The first caller that is not Windows or the C runtime.
+    static string CallingModule(ExitedThread thread)
+    {
+        foreach (string line in thread.Stack) {
+            int plus = line.IndexOf("+0x", StringComparison.Ordinal);
+            if (plus <= 0) continue;
+            string module = line.Substring(0, plus);
+            string lower = module.ToLowerInvariant();
+            if (Array.IndexOf(SystemModules, lower) < 0 && !lower.StartsWith("vcruntime")) return module;
+        }
+        return "";
+    }
+
+    static void RecordProcessExit(uint threadId, double seconds)
+    {
+        ExitSeconds = seconds;
+        if (ExitCode == 0) return;
+        ExitedThread last = CaptureExit(threadId, ExitCode, seconds);
+        ExitedThreads.Add(last);
+        // ExitProcess stops every other thread first, so its caller is the last
+        // one left. A direct TerminateProcess can leave another thread last.
+        if (CalledTerminate(last)) {
+            EndedBy = last;
+        } else {
+            EndedBy = ExitedThreads.FindLast(t => t.Code == ExitCode && seconds - t.Seconds < 10 && CalledTerminate(t));
+        }
+        if (EndedBy != null) EndedByModule = CallingModule(EndedBy);
+    }
 
     static bool Fatal(uint code)
     {
@@ -226,9 +319,19 @@ public static class CrashWatcher
         return text.TrimEnd('\0', '\r', '\n');
     }
 
-    // Returns when the player exits, Q is pressed, or maxSeconds passes.
+    // Returns when the player exits, Q is pressed, or a positive maxSeconds passes.
     public static void Run(int processId, IntPtr process, int maxSeconds, int maxFirstChance)
     {
+        Records.Clear();
+        Messages.Clear();
+        Exited = false;
+        ExitCode = 0;
+        Error = "";
+        EndedBy = null;
+        EndedByModule = "";
+        ExitSeconds = 0;
+        ExitedThreads.Clear();
+        Components.Clear();
         if (!DebugActiveProcess((uint)processId)) {
             Error = "Could not attach (Win32 error " + Marshal.GetLastWin32Error()
                 + "). Is another debugger attached, or is the player elevated?";
@@ -238,10 +341,9 @@ public static class CrashWatcher
         StackSampler.Begin(process);
         var clock = System.Diagnostics.Stopwatch.StartNew();
         IntPtr debugEvent = Marshal.AllocHGlobal(512);
-        int firstChanceRecorded = 0;
         bool attached = true;
         try {
-            while (clock.Elapsed.TotalSeconds < maxSeconds) {
+            while (maxSeconds <= 0 || clock.Elapsed.TotalSeconds < maxSeconds) {
                 try {
                     if (Console.KeyAvailable && char.ToUpperInvariant(Console.ReadKey(true).KeyChar) == 'Q') break;
                 } catch (InvalidOperationException) { }
@@ -255,11 +357,14 @@ public static class CrashWatcher
                         uint code = (uint)Marshal.ReadInt32(debugEvent, 16);
                         ulong address = (ulong)Marshal.ReadInt64(debugEvent, 32);
                         bool firstChance = Marshal.ReadInt32(debugEvent, 168) != 0;
-                        if (code == 0x80000003 || code == 0x4000001F) break; // attach breakpoint
+                        if (firstChance && (code == 0x80000003 || code == 0x4000001F)) break; // attach breakpoint
                         status = DBG_EXCEPTION_NOT_HANDLED;
-                        bool record = !firstChance || (Fatal(code) && firstChanceRecorded < maxFirstChance);
+                        bool record = !firstChance || (Fatal(code) && maxFirstChance > 0);
                         if (!record) break;
-                        if (firstChance) ++firstChanceRecorded;
+                        if (firstChance) {
+                            int count = Records.FindAll(r => r.FirstChance).Count;
+                            if (count >= maxFirstChance) Records.RemoveAt(Records.FindIndex(r => r.FirstChance));
+                        }
                         StackSampler.Refresh();
                         var item = new CrashRecord {
                             Seconds = clock.Elapsed.TotalSeconds, Code = code, FirstChance = firstChance,
@@ -274,7 +379,17 @@ public static class CrashWatcher
                     case 3: // CREATE_PROCESS_DEBUG_EVENT: close the image file handle.
                     case 6: { // LOAD_DLL_DEBUG_EVENT
                         IntPtr file = Marshal.ReadIntPtr(debugEvent, 16);
-                        if (file != IntPtr.Zero) CloseHandle(file);
+                        if (file != IntPtr.Zero) {
+                            NoteModule(file);
+                            CloseHandle(file);
+                        }
+                        break;
+                    }
+                    case 4: { // EXIT_THREAD_DEBUG_EVENT
+                        uint threadCode = (uint)Marshal.ReadInt32(debugEvent, 16);
+                        if (threadCode == 0) break;
+                        ExitedThreads.Add(CaptureExit(eventThread, threadCode, clock.Elapsed.TotalSeconds));
+                        if (ExitedThreads.Count > MaxExitedThreads) ExitedThreads.RemoveAt(0);
                         break;
                     }
                     case 8: { // OUTPUT_DEBUG_STRING_EVENT
@@ -293,6 +408,7 @@ public static class CrashWatcher
                     case 5: // EXIT_PROCESS_DEBUG_EVENT
                         Exited = true;
                         ExitCode = (uint)Marshal.ReadInt32(debugEvent, 16);
+                        RecordProcessExit(eventThread, clock.Elapsed.TotalSeconds);
                         ContinueDebugEvent(eventProcess, eventThread, DBG_CONTINUE);
                         attached = false;
                         return;
